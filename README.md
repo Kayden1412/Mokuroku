@@ -68,8 +68,10 @@ The signed APK appears at `build/app.apk`.
   particles are filtered out.
 - Similarity blends sublinear-TF (`1 + ln(count)`), rank-weighted TF-IDF
   cosine over deinflected content words (JMdict POS filtering + Jiten global
-  ranks, with low-overlap damping) and sublinear-TF Japanese character bigrams.
-  Common words are omitted from the shared-word list.
+  ranks, with low-overlap damping), a cosine over compact int8 semantic vectors
+  derived from JMdict English glosses (`assets/embed.bin`), and sublinear-TF
+  Japanese character bigrams. Common words are omitted from the shared-word
+  list. Regenerate the vectors with `python3 scripts/gen_embed_bin.py`.
 - The **Library** tab is the main screen; **Storage** shows how much space computed
   data and old EPUB copies use and lets you delete either per book or in bulk.
 - Cover images are downscaled to 360×480 JPEGs to keep the app small.

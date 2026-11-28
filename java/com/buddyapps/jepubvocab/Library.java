@@ -59,6 +59,7 @@ public final class Library {
     private static HashMap<String, Integer> profileGramDf;
     private static double[] profileWordNorm = new double[0];
     private static double[] profileGramNorm = new double[0];
+    private static double[][] profileEmbed = new double[0][];
     private static boolean profilesReady;
     private static int totalVocabCount = -1;
     private static ArrayList<VocabEntry> allVocab;
@@ -80,6 +81,7 @@ public final class Library {
         profileGramDf = null;
         profileWordNorm = new double[0];
         profileGramNorm = new double[0];
+        profileEmbed = new double[0][];
         profilesReady = false;
     }
 
@@ -117,6 +119,7 @@ public final class Library {
     /** Parsing and similarity need the offline dictionaries; launch does not. */
     static void ensureDictionaries(Context c) {
         Tokenizer.ensureReady(c);
+        EmbedVec.load(c);
     }
 
     private static File migrationMarker(Context c) {
@@ -554,6 +557,7 @@ public final class Library {
         profileGramDf = null;
         profileWordNorm = new double[0];
         profileGramNorm = new double[0];
+        profileEmbed = new double[0][];
         profilesReady = false;
         int total = 0;
         for (int i = 0; i < books.size(); i++) {
@@ -608,6 +612,25 @@ public final class Library {
         return tf(count) * idf * JitenRank.weight(word);
     }
 
+    /** L2-normalized semantic fingerprint of a lemma-keyed vocabulary map. */
+    private static double[] embeddingVector(Map<String, Integer> simVocab) {
+        double[] v = new double[EmbedVec.DIM];
+        if (simVocab == null || !EmbedVec.isLoaded()) return v;
+        for (Map.Entry<String, Integer> e : simVocab.entrySet()) {
+            byte[] vec = EmbedVec.get(e.getKey());
+            if (vec == null) continue;
+            double w = wordWeight(e.getKey(), e.getValue());
+            for (int d = 0; d < EmbedVec.DIM; d++) v[d] += w * vec[d];
+        }
+        double norm = 0.0;
+        for (double x : v) norm += x * x;
+        if (norm > 0) {
+            double inv = 1.0 / Math.sqrt(norm);
+            for (int d = 0; d < EmbedVec.DIM; d++) v[d] *= inv;
+        }
+        return v;
+    }
+
     private static double cosine(double dot, double na, double nb) {
         if (na <= 0 || nb <= 0) return 0.0;
         double value = dot / Math.sqrt(na * nb);
@@ -624,6 +647,13 @@ public final class Library {
     private static double matchScore(Map<String, Integer> vocabA,
                                      Map<String, Integer> gramsA,
                                      int otherIndex) {
+        return matchScore(vocabA, gramsA, otherIndex, embeddingVector(vocabA));
+    }
+
+    /** Same score with the caller's semantic vector reused across candidates. */
+    private static double matchScore(Map<String, Integer> vocabA,
+                                     Map<String, Integer> gramsA,
+                                     int otherIndex, double[] embedA) {
         if (books.size() < 2 || profiles == null || otherIndex >= profiles.size()) return 0.0;
         BookProfile other = profiles.get(otherIndex);
         Map<String, Integer> otherVocab = other.simVocab;
@@ -649,7 +679,16 @@ public final class Library {
             Integer count = other.grams.get(e.getKey());
             if (count != null) gramDot += w * weight(e.getKey(), count);
         }
-        return 0.7 * wordCos + 0.3 * cosine(gramDot, gramNorm, profileGramNorm[otherIndex]);
+        double gramCos = cosine(gramDot, gramNorm, profileGramNorm[otherIndex]);
+        if (!EmbedVec.isLoaded() || embedA == null || embedA.length != EmbedVec.DIM
+                || otherIndex >= profileEmbed.length
+                || profileEmbed[otherIndex].length != EmbedVec.DIM) {
+            return 0.7 * wordCos + 0.3 * gramCos;
+        }
+        double embedDot = 0.0;
+        double[] embedB = profileEmbed[otherIndex];
+        for (int d = 0; d < EmbedVec.DIM; d++) embedDot += embedA[d] * embedB[d];
+        return 0.55 * wordCos + 0.20 * cosine(embedDot, 1.0, 1.0) + 0.25 * gramCos;
     }
 
     private static synchronized void ensureProfiles(Context c) {
@@ -682,6 +721,7 @@ public final class Library {
         }
         profileWordNorm = new double[n];
         profileGramNorm = new double[n];
+        profileEmbed = new double[n][EmbedVec.DIM];
         for (int i = 0; i < n; i++) {
             BookProfile p = profiles.get(i);
             if (p == null) continue;
@@ -693,6 +733,7 @@ public final class Library {
                 double w = weight(e.getKey(), e.getValue());
                 profileGramNorm[i] += w * w;
             }
+            profileEmbed[i] = embeddingVector(p.simVocab);
         }
     }
 
@@ -722,8 +763,9 @@ public final class Library {
         double[][] matrix = new double[n][n];
         for (int i = 0; i < n; i++) {
             BookProfile a = profiles.get(i);
+            double[] embedA = profileEmbed[i];
             for (int j = i + 1; j < n; j++) {
-                double score = matchScore(a.simVocab, a.grams, j);
+                double score = matchScore(a.simVocab, a.grams, j, embedA);
                 matrix[i][j] = score;
                 matrix[j][i] = score;
             }
@@ -781,10 +823,11 @@ public final class Library {
         ensureProfiles(c);
         ensureDictionaries(c);
         Map<String, Integer> pageSim = toSimilarityVocab(page.vocab, null);
+        double[] pageEmbed = embeddingVector(pageSim);
         ArrayList<SimilarInfo> out = new ArrayList<SimilarInfo>();
         for (int i = 0; i < books.size(); i++) {
             if (i == source.index) continue;
-            double score = matchScore(pageSim, page.grams, i);
+            double score = matchScore(pageSim, page.grams, i, pageEmbed);
             out.add(new SimilarInfo(i, score, null));
         }
         Collections.sort(out);
