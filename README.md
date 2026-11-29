@@ -71,7 +71,10 @@ The signed APK appears at `build/app.apk`.
   ranks, with low-overlap damping), a cosine over compact int8 semantic vectors
   derived from JMdict English glosses (`assets/embed.bin`), and sublinear-TF
   Japanese character bigrams. Common words are omitted from the shared-word
-  list. Regenerate the vectors with `python3 scripts/gen_embed_bin.py`.
+  list. `assets/embed.bin` holds 100k int8 vectors from the full JMdict_e;
+  the original common-word subset fixes the projection so older vectors are
+  unchanged. Regenerate with `python3 scripts/gen_embed_bin.py` (needs
+  `JMdict_e.gz` plus `data/jmdict.txt` and `data/jiten_rank.txt`).
 - The **Library** tab is the main screen; **Storage** shows how much space computed
   data and old EPUB copies use and lets you delete either per book or in bulk.
 - Cover images are downscaled to 360×480 JPEGs to keep the app small.

@@ -2,3 +2,6 @@ build/
 *.apk
 TODO.md
 data/
+
+# Local source for scripts/gen_embed_bin.py (not bundled)
+JMdict_e.gz
