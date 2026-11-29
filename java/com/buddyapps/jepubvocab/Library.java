@@ -50,7 +50,7 @@ public final class Library {
     static final int CACHE_VERSION = 8;
     // Stored similarity shortlists are scored by matchScore(); bump when that
     // formula changes so existing libraries are re-ranked once after an update.
-    private static final int PROFILE_VERSION = 3;
+    private static final int PROFILE_VERSION = 4;
     private static final long serialVersionUID = 1L;
 
     private static StorageDb db;
@@ -718,12 +718,12 @@ public final class Library {
         if (!EmbedVec.isLoaded() || embedA == null || embedA.length != EmbedVec.DIM
                 || otherIndex >= profileEmbed.length
                 || profileEmbed[otherIndex].length != EmbedVec.DIM) {
-            return 0.7 * wordCos + 0.3 * gramCos;
+            return (2.0 * wordCos + gramCos) / 3.0;
         }
         double embedDot = 0.0;
         double[] embedB = profileEmbed[otherIndex];
         for (int d = 0; d < EmbedVec.DIM; d++) embedDot += embedA[d] * embedB[d];
-        return 0.55 * wordCos + 0.20 * cosine(embedDot, 1.0, 1.0) + 0.25 * gramCos;
+        return 0.50 * wordCos + 0.25 * cosine(embedDot, 1.0, 1.0) + 0.25 * gramCos;
     }
 
     private static synchronized void ensureProfiles(Context c) {
