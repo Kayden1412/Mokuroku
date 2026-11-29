@@ -50,7 +50,7 @@ public final class Library {
     static final int CACHE_VERSION = 8;
     // Stored similarity shortlists are scored by matchScore(); bump when that
     // formula changes so existing libraries are re-ranked once after an update.
-    private static final int PROFILE_VERSION = 1;
+    private static final int PROFILE_VERSION = 2;
     private static final long serialVersionUID = 1L;
 
     private static StorageDb db;
