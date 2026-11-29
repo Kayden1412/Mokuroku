@@ -10,6 +10,7 @@ import android.provider.OpenableColumns;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -47,6 +48,9 @@ public final class Library {
     // Bump when parsing changes so stored books are rebuilt once. StorageDb
     // uses this as its schema version, so old rows are dropped automatically.
     static final int CACHE_VERSION = 8;
+    // Stored similarity shortlists are scored by matchScore(); bump when that
+    // formula changes so existing libraries are re-ranked once after an update.
+    private static final int PROFILE_VERSION = 1;
     private static final long serialVersionUID = 1L;
 
     private static StorageDb db;
@@ -175,6 +179,37 @@ public final class Library {
             if (f.isFile() && f.getName().toLowerCase().endsWith(".epub")) return true;
         }
         return false;
+    }
+
+    private static File profileVersionMarker(Context c) {
+        return new File(c.getFilesDir(), "profile.version");
+    }
+
+    private static boolean profileVersionOk(Context c) {
+        File marker = profileVersionMarker(c);
+        if (!marker.exists()) return false;
+        try {
+            DataInputStream in = new DataInputStream(new FileInputStream(marker));
+            try {
+                return in.readInt() == PROFILE_VERSION;
+            } finally {
+                in.close();
+            }
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    private static void markProfileVersion(Context c) {
+        try {
+            DataOutputStream out = new DataOutputStream(
+                    new FileOutputStream(profileVersionMarker(c)));
+            try {
+                out.writeInt(PROFILE_VERSION);
+            } finally {
+                out.close();
+            }
+        } catch (Throwable ignored) { }
     }
 
     private static boolean legacyVersionOk(Context c) {
@@ -693,6 +728,7 @@ public final class Library {
 
     private static synchronized void ensureProfiles(Context c) {
         ensureDb(c);
+        if (!profileVersionOk(c)) db.clearProfiles();
         if (profilesReady && profiles != null && profiles.size() == books.size()) return;
         ArrayList<BookProfile> stored = db.loadProfiles();
         boolean complete = stored.size() == books.size();
@@ -803,6 +839,7 @@ public final class Library {
             profiles.get(i).similar = out;
         }
         db.saveProfiles(books, profiles);
+        markProfileVersion(c);
         profilesReady = true;
         bookSimilarCache.clear();
     }
