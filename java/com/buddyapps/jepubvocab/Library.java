@@ -75,6 +75,14 @@ public final class Library {
         if (db == null) db = new StorageDb(c);
     }
 
+    static synchronized void closeDb() {
+        if (db != null) {
+            try { db.checkpoint(); } catch (Throwable ignored) { }
+            try { db.close(); } catch (Throwable ignored) { }
+            db = null;
+        }
+    }
+
     private static void clearCaches() {
         Ui.clearCovers();
         allVocab = null;

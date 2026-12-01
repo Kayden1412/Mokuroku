@@ -6,6 +6,7 @@ import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
 
+import java.io.File;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.ObjectInputStream;
@@ -512,5 +513,20 @@ final class StorageDb extends SQLiteOpenHelper {
         db.delete(CHUNKS, null, null);
         db.delete(PROFILES, null, null);
         db.delete(BOOKS, null, null);
+    }
+
+    synchronized void checkpoint() {
+        Cursor c = null;
+        try {
+            c = getWritableDatabase().rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null);
+            if (c.moveToFirst()) { /* drain */ }
+        } catch (Throwable ignored) {
+        } finally {
+            if (c != null) c.close();
+        }
+    }
+
+    File databaseFile() {
+        return appContext.getDatabasePath(DB_NAME);
     }
 }

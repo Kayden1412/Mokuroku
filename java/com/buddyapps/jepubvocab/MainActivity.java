@@ -40,6 +40,8 @@ import java.util.Locale;
 public class MainActivity extends Activity {
 
     private static final int PICK_EPUBS = 42;
+    private static final int REQ_EXPORT = 43;
+    private static final int REQ_IMPORT = 44;
     private static final String[] VIEW_NAMES = {"Card", "List", "Grid"};
     private static final String[] SORT_NAMES = {
             "Name", "Time added", "Characters", "Words", "Dialogue", "Avg sentence length"};
@@ -286,6 +288,12 @@ public class MainActivity extends Activity {
         storageSummary = Ui.label(this, "", 12, Ui.secondary(this), false);
         box.addView(storageSummary);
 
+        box.addView(smallButton("Export backup…", new View.OnClickListener() {
+            @Override public void onClick(View v) { exportBackup(); }
+        }));
+        box.addView(smallButton("Import backup…", new View.OnClickListener() {
+            @Override public void onClick(View v) { confirmImportBackup(); }
+        }));
         box.addView(smallButton("Delete all computed data",
                 new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -320,7 +328,8 @@ public class MainActivity extends Activity {
         }));
         box.addView(Ui.label(this,
                 "New imports keep only extracted text, word data and a small cover. "
-                        + "The original EPUB is never stored.",
+                        + "The original EPUB is never stored. Backup includes your parsed library "
+                        + "and app settings; use it to move data before installing a local build.",
                 12, Ui.faint(this), false));
 
         storageList = new LinearLayout(this);
@@ -632,16 +641,23 @@ public class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode != PICK_EPUBS || resultCode != RESULT_OK || data == null) return;
-        ArrayList<Uri> uris = new ArrayList<Uri>();
-        if (data.getClipData() != null) {
-            for (int i = 0; i < data.getClipData().getItemCount(); i++) {
-                uris.add(data.getClipData().getItemAt(i).getUri());
+        if (resultCode != RESULT_OK || data == null) return;
+        Uri uri = data.getData();
+        if (requestCode == PICK_EPUBS) {
+            ArrayList<Uri> uris = new ArrayList<Uri>();
+            if (data.getClipData() != null) {
+                for (int i = 0; i < data.getClipData().getItemCount(); i++) {
+                    uris.add(data.getClipData().getItemAt(i).getUri());
+                }
+            } else if (uri != null) {
+                uris.add(uri);
             }
-        } else if (data.getData() != null) {
-            uris.add(data.getData());
+            if (!uris.isEmpty()) importUris(uris);
+        } else if (requestCode == REQ_EXPORT && uri != null) {
+            exportBackupTo(uri);
+        } else if (requestCode == REQ_IMPORT && uri != null) {
+            importBackupFrom(uri);
         }
-        if (!uris.isEmpty()) importUris(uris);
     }
 
     private void importUris(final List<Uri> uris) {
@@ -673,6 +689,120 @@ public class MainActivity extends Activity {
                 });
             }
         }).start();
+    }
+
+    private void exportBackup() {
+        Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType(Backup.MIME);
+        i.putExtra(Intent.EXTRA_TITLE, Backup.defaultName());
+        try {
+            startActivityForResult(i, REQ_EXPORT);
+        } catch (Exception e) {
+            Toast.makeText(this, "No file picker available", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void exportBackupTo(final Uri uri) {
+        final ProgressDialog progress = ProgressDialog.show(this, "Exporting backup",
+                "Writing library backup…", true, false);
+        new Thread(new Runnable() {
+            @Override public void run() {
+                final Throwable[] failure = new Throwable[1];
+                try {
+                    java.io.OutputStream out = getContentResolver().openOutputStream(uri, "wt");
+                    if (out == null) throw new java.io.IOException("Can't open output");
+                    try {
+                        Backup.exportTo(MainActivity.this, out);
+                    } finally {
+                        out.close();
+                    }
+                } catch (Throwable e) {
+                    failure[0] = e;
+                }
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        progress.dismiss();
+                        refresh();
+                        Toast.makeText(MainActivity.this,
+                                failure[0] == null ? "Backup exported"
+                                        : "Export failed: " + failure[0].getMessage(),
+                                Toast.LENGTH_LONG).show();
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private void confirmImportBackup() {
+        new AlertDialog.Builder(this)
+                .setTitle("Import backup?")
+                .setMessage("This replaces the current parsed library and app settings with the backup. Copied EPUB files in app storage are not removed.")
+                .setPositiveButton("Choose backup", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) { pickBackup(); }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void pickBackup() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{Backup.MIME, "application/octet-stream"});
+        try {
+            startActivityForResult(i, REQ_IMPORT);
+        } catch (Exception e) {
+            Toast.makeText(this, "No file picker available", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void importBackupFrom(final Uri uri) {
+        final ProgressDialog progress = ProgressDialog.show(this, "Importing backup",
+                "Restoring library backup…", true, false);
+        new Thread(new Runnable() {
+            @Override public void run() {
+                final Throwable[] failure = new Throwable[1];
+                try {
+                    java.io.InputStream in = getContentResolver().openInputStream(uri);
+                    if (in == null) throw new java.io.IOException("Can't open backup");
+                    try {
+                        Backup.importFrom(MainActivity.this, in);
+                    } finally {
+                        in.close();
+                    }
+                    Library.rebuild(MainActivity.this);
+                } catch (Throwable e) {
+                    failure[0] = e;
+                }
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        progress.dismiss();
+                        if (failure[0] == null) {
+                            reloadPrefs();
+                            refresh();
+                            Toast.makeText(MainActivity.this, "Backup imported",
+                                    Toast.LENGTH_LONG).show();
+                        } else {
+                            try { Library.rebuild(MainActivity.this); } catch (Throwable ignored) { }
+                            refresh();
+                            Toast.makeText(MainActivity.this,
+                                    "Import failed: " + failure[0].getMessage(),
+                                    Toast.LENGTH_LONG).show();
+                        }
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private void reloadPrefs() {
+        prefs = getSharedPreferences("mokuroku", MODE_PRIVATE);
+        viewMode = prefs.getInt("view", Ui.MODE_LIST);
+        sortMode = prefs.getInt("sort", 0);
+        sortDescending = prefs.getBoolean("desc", sortMode != 0);
+        updateButtons();
+        switchViews();
     }
 
     private void rebuild() {
