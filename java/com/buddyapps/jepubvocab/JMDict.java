@@ -96,7 +96,7 @@ final class JMDict {
         DictBin d = dict;
         if (d == null || form == null) return 0;
         int node = d.lookup(form);
-        return node < 0 ? 0 : d.pos[node];
+        return node < 0 ? 0 : d.pos(node);
     }
 
     /** Reading of a dictionary form, cached because furigana checks are hot. */

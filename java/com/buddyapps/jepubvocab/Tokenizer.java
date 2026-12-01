@@ -84,117 +84,44 @@ final class Tokenizer {
             "ておく", "でおく", "です", "ですか"
     };
 
+    /**
+     * Null-safe read-only view over the precompiled LOUDS trie in
+     * {@code assets/dict.bin}. Traversal is rank/select over a bitvector, so
+     * only the compact dictionary buffers are held in memory.
+     */
     private static final class Trie {
-        int[] root;
-        char[] ch;
-        int[] first;
-        int[] next;
-        byte[] flags;
-        byte[] pos;
-        int[] rank;
-        int size = 1; // node 0 is unused sentinel
+        private final DictBin d;
 
-        Trie(int capacity) {
-            root = new int[65536];
-            Arrays.fill(root, -1);
-            ch = new char[capacity];
-            first = new int[capacity];
-            next = new int[capacity];
-            flags = new byte[capacity];
-            pos = new byte[capacity];
-            rank = new int[capacity];
-            Arrays.fill(first, -1);
-            Arrays.fill(next, -1);
-        }
-
-        /** Zero-copy view over the precompiled trie in assets/dict.bin. */
         Trie(DictBin d) {
-            root = d.root;
-            ch = d.ch;
-            first = d.firstChild;
-            next = d.nextSibling;
-            flags = d.flags;
-            pos = d.pos;
-            rank = d.rank;
+            this.d = d;
         }
 
-        private void ensureCapacity(int needed) {
-            if (needed <= ch.length) return;
-            int cap = ch.length + (ch.length >> 1);
-            if (cap < needed) cap = needed;
-            int oldLen = ch.length;
-            ch = Arrays.copyOf(ch, cap);
-            first = Arrays.copyOf(first, cap);
-            next = Arrays.copyOf(next, cap);
-            flags = Arrays.copyOf(flags, cap);
-            pos = Arrays.copyOf(pos, cap);
-            rank = Arrays.copyOf(rank, cap);
-            Arrays.fill(first, oldLen, cap, -1);
-            Arrays.fill(next, oldLen, cap, -1);
+        int root(char c) {
+            return d == null ? -1 : d.rootNode(c);
         }
 
-        void insert(String word, int wordRank, boolean isWord, boolean isStem) {
-            int len = word.length();
-            if (len == 0) return;
-            char c0 = word.charAt(0);
-            int node = root[c0];
-            if (node < 0) {
-                node = alloc(c0);
-                root[c0] = node;
-            }
-            for (int i = 1; i < len; i++) {
-                char c = word.charAt(i);
-                int child = first[node];
-                while (child >= 0 && ch[child] != c) child = next[child];
-                if (child < 0) {
-                    child = alloc(c);
-                    next[child] = first[node];
-                    first[node] = child;
-                }
-                node = child;
-            }
-            if (isWord) {
-                flags[node] |= FLAG_WORD;
-                if (rank[node] == 0 || wordRank < rank[node]) {
-                    rank[node] = wordRank;
-                }
-            }
-            if (isStem) flags[node] |= FLAG_STEM;
-        }
-
-        private int alloc(char c) {
-            ensureCapacity(size + 1);
-            int id = size++;
-            ch[id] = c;
-            first[id] = -1;
-            next[id] = -1;
-            flags[id] = 0;
-            pos[id] = 0;
-            rank[id] = 0;
-            return id;
-        }
-
-        void trim() {
-            ch = Arrays.copyOf(ch, size);
-            first = Arrays.copyOf(first, size);
-            next = Arrays.copyOf(next, size);
-            flags = Arrays.copyOf(flags, size);
-            pos = Arrays.copyOf(pos, size);
-            rank = Arrays.copyOf(rank, size);
+        int child(int node, char c) {
+            return d == null ? -1 : d.child(node, c);
         }
 
         int lookup(String word) {
-            if (word == null || word.isEmpty()) return -1;
-            int node = root[word.charAt(0)];
-            if (node < 0) return -1;
-            for (int i = 1; i < word.length(); i++) {
-                char c = word.charAt(i);
-                int child = first[node];
-                while (child >= 0 && ch[child] != c) child = next[child];
-                if (child < 0) return -1;
-                node = child;
-            }
-            return node;
+            return d == null ? -1 : d.lookup(word);
+        }
+
+        boolean isWord(int node) {
+            return d != null && d.isWord(node);
+        }
+
+        byte flags(int node) {
+            return d == null ? 0 : d.flags(node);
+        }
+
+        byte pos(int node) {
+            return d == null ? 0 : d.pos(node);
+        }
+
+        int rank(int node) {
+            return d == null ? 0 : d.rank(node);
         }
     }
 
@@ -279,15 +206,7 @@ final class Tokenizer {
             JMNedict.load(c);
             JitenRank.load(c);
             DictBin d = JMDict.dict();
-            if (d != null) {
-                trie = new Trie(d);
-            } else {
-                // No precompiled dictionary: leave the tokenizer idle rather
-                // than spending seconds parsing text files on the UI thread.
-                Trie empty = new Trie(1);
-                empty.trim();
-                trie = empty;
-            }
+            trie = new Trie(d);
         }
     }
 
@@ -448,15 +367,15 @@ final class Tokenizer {
                 char ch0 = text.charAt(absI);
                 int maxEnd = Math.min(n, i + MAX_WORD_LEN);
 
-                // 1. Direct dictionary edges via the flat primitive trie.
+                // 1. Direct dictionary edges via the LOUDS trie.
                 int maxStemRel = -1;
-                int node = t.root[ch0];
+                int node = t.root(ch0);
                 for (int j = i + 1; node >= 0; ) {
-                    byte f = t.flags[node];
+                    byte f = t.flags(node);
                     if ((f & FLAG_STEM) != 0) maxStemRel = j;
                     if ((f & FLAG_WORD) != 0) {
-                        byte edgeClass = t.pos[node];
-                        int r = t.rank[node];
+                        byte edgeClass = t.pos(node);
+                        int r = t.rank(node);
                         if (r <= 0) r = DEFAULT_RANK;
                         double c = baseCost + BASE_WORD_COST + Math.log(r + 2.0)
                                 + transition(prevClass, edgeClass);
@@ -466,9 +385,7 @@ final class Tokenizer {
                     }
                     if (j >= maxEnd) break;
                     char nextChar = text.charAt(start + j);
-                    int child = t.first[node];
-                    while (child >= 0 && t.ch[child] != nextChar) child = t.next[child];
-                    node = child;
+                    node = t.child(node, nextChar);
                     j++;
                 }
 
@@ -540,10 +457,10 @@ final class Tokenizer {
                     byte edgeClass = POS_UNKNOWN;
                     int r = DEFAULT_RANK;
                     int node2 = t.lookup(norm);
-                    if (node2 >= 0 && (t.flags[node2] & FLAG_WORD) != 0) {
+                    if (node2 >= 0 && t.isWord(node2)) {
                         lemma = norm;
-                        edgeClass = t.pos[node2];
-                        r = t.rank[node2] > 0 ? t.rank[node2] : DEFAULT_RANK;
+                        edgeClass = t.pos(node2);
+                        r = t.rank(node2) > 0 ? t.rank(node2) : DEFAULT_RANK;
                     } else {
                         JMDict.InflectHit hit = cachedInflection(norm);
                         if (hit == null) continue;

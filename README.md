@@ -30,12 +30,16 @@ Japanese transforms. Regenerate them with `scripts/gen_deinflector.py` from a
 shallow clone. Matcher word ranks come from the full [Jiten global frequency dictionary](https://jiten.moe/frequency-dictionaries)
 (CC BY-SA 4.0) — all ~463k unique words, not just the top 100k.
 
-Both dictionaries are compiled into a single prebuilt binary trie at
+Both dictionaries are compiled into a single prebuilt binary at
 `assets/dict.bin`. To regenerate it, run `scripts/build_jmdict.py` (from
 `JMdict_e.gz`) and `scripts/gen_jiten_rank.py` (from Jiten's Global CSV) to
 refresh the intermediate text files in `data/`, then run
 `python3 scripts/gen_dict_bin.py`. The app reads the binary directly, so startup
-does not parse text files or build a large HashMap.
+does not parse text files or build a large HashMap. The trie is stored as a
+LOUDS bitvector: nodes are numbered in breadth-first order with contiguous,
+label-sorted children, and a sampled select0 index recovers each child range.
+That keeps the whole 783k-node trie around 5 MB instead of the ~12.5 MB the old
+first-child/next-sibling pointer arrays needed.
 
 ## Build Locally
 
@@ -57,7 +61,7 @@ The signed APK appears at `build/app.apk`.
   EPUBs copied by older versions are shown in the **Storage** tab and can be
   deleted there.
 - Text is stripped of markup, split into ~1400-character pages, and tokenized with
-  a rank-scored, POS-aware beam tokenizer over a compact flat-array trie of
+  a rank-scored, POS-aware beam tokenizer over a compact LOUDS trie of
   JMdict and Jiten forms precompiled into `assets/dict.bin`. Script runs (kanji
   + okurigana, hiragana, katakana) fall back to morphological heuristics,
   stem-gated deinflection collapses inflections to lemmas, and colloquial

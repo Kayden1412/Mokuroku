@@ -37,7 +37,7 @@ final class JitenRank {
         if (node < 0 || !d.isWord(node)) {
             result = OOV_RANK;
         } else {
-            int r = d.rank[node];
+            int r = d.rank(node);
             result = r > 0 ? r : DEFAULT_RANK; // JMdict-only word
         }
         synchronized (CACHE) {

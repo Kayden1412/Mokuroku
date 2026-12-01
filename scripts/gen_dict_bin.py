@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build assets/dict.bin: a precompiled flat-array trie + packed JMdict/JitenRank binary.
+"""Build assets/dict.bin: a LOUDS trie + packed JMdict/JitenRank binary.
 
 Inputs:
   data/jmdict.txt     (or assets/jmdict.txt if not moved yet)
@@ -8,34 +8,43 @@ Inputs:
 Output:
   assets/dict.bin
 
-The trie is the exact same flat-array structure used by Tokenizer.java's inner
-Trie class (char[] ch, int[] firstChild, int[] nextSibling, byte[] flags,
-int[] rank), but serialized to a binary file instead of built from text at
-runtime. This eliminates ~4 MB of text parsing and ~30 MB of HashMap allocation
-on every cold start.
+The trie used to serialise a flat-array structure (int32 firstChild +
+int32 nextSibling + uint16 label + int32 rank per node, ~20 bytes/node).
+This version stores the same tree as a level-order LOUDS bitvector plus a
+select0 sample index, with dense per-node payloads:
+
+  * children are numbered in breadth-first order and sorted by label, so a
+    node's children occupy one contiguous id range;
+  * the LOUDS bitvector (2*N-1 bits) plus a select0 sample every SAMPLE
+    nodes recovers (firstChild, childCount) with rank/select arithmetic;
+  * flags+POS share one byte, Jiten rank is a 24-bit integer.
+
+That shrinks the trie from ~12.5 MB to ~5 MB at runtime.
 
 Binary layout (big-endian):
-  magic:          "MKD3" (4 bytes)
+  magic:          "MKD4" (4 bytes)
 
   -- Section 1: Trie --
   nodeCount:      int32 (node 0 is unused sentinel)
   rootSize:       int32 (always 65536: one slot per UTF-16 code unit)
-  root:           int32[rootSize]  (root[c] = first trie node for char c, or -1)
-  ch:             uint16[nodeCount]
-  firstChild:     int32[nodeCount]
-  nextSibling:    int32[nodeCount]
-  flags:          byte[nodeCount]  (bit0=word, bit1=stem)
-  pos:            byte[nodeCount]  (coarse POS class, see POS_* below)
-  rank:           int32[nodeCount]
+  root:           int32[rootSize]  (root[c] = BFS node id for char c, or -1)
+  loudsWords:     int32 (number of 32-bit words in the bitvector)
+  louds:          uint32[loudsWords]
+  selectCount:    int32
+  selectSample:   int32 (SAMPLE, nodes per select sample)
+  select:         uint32[selectCount]  (positions of zero #1, #(1+SAMPLE), ...)
+  labels:         uint16[nodeCount]    (label per node; index 0 unused)
+  meta:           byte[nodeCount]      (bit0=word, bit1=stem, bits2..5=POS)
+  rank:           uint24[nodeCount]    (Jiten frequency rank)
 
   -- Section 2: JMDict entry table --
   formCount:      int32
-  formNodeId:     int32[formCount]
+  formNodeId:     uint24[formCount]    (sorted ascending)
   formToEntry:    uint16[formCount]
   entryCount:     int32
-  entryConds:     int32[entryCount]
-  entryContent:   byte[entryCount]  (1=content, 0=not)
-  entryOffsets:   int32[entryCount + 1]
+  entryConds:     uint16[entryCount]   (deinflection bitmask)
+  entryContent:   byte[(entryCount+7)/8] (bit per entry, MSB first)
+  entryOffsets:   uint24[entryCount + 1]
   blobLen:        int32
   entryBlob:      byte[blobLen]  (UTF-8: word\0reading\0pos\0glosses per entry)
 """
@@ -45,6 +54,8 @@ import struct
 import zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+SAMPLE = 16  # select0 sample interval (nodes)
 
 NON_CONTENT_POS = {
     "particle",
@@ -162,10 +173,10 @@ def pos_class(pos_list: list[str]) -> int:
     return cls
 
 
-# ---- Flat-array trie builder (mirrors Tokenizer.java's Trie exactly) ----
+# ---- Flat-array trie builder (only used at generation time) ----
 
 class Trie:
-    """Flat-array trie with linked-list children, identical to Tokenizer.java."""
+    """Flat-array trie with linked-list children, used to build the tree."""
 
     def __init__(self, capacity: int = 230000):
         self.root = [-1] * 65536
@@ -234,6 +245,155 @@ class Trie:
         return node
 
 
+class BitWriter:
+    """MSB-first bit packer into uint32 words, tracking bit positions."""
+
+    def __init__(self):
+        self.words: list[int] = []
+        self.cur = 0
+        self.fill = 0
+        self.pos = 0
+
+    def bit(self, b: int) -> None:
+        self.cur = (self.cur << 1) | b
+        self.fill += 1
+        self.pos += 1
+        if self.fill == 32:
+            self.words.append(self.cur)
+            self.cur = 0
+            self.fill = 0
+
+    def finish(self) -> None:
+        if self.fill:
+            self.words.append(self.cur << (32 - self.fill))
+            self.cur = 0
+            self.fill = 0
+
+
+class Louds:
+    """Level-order LOUDS view of the flat trie."""
+
+    def __init__(self, trie: Trie):
+        n = trie.size
+        # Children of every old node, sorted by label so the id range is
+        # ordered and can be binary-searched.
+        children: list = [None] * n
+        for i in range(1, n):
+            lst = []
+            c = trie.first[i]
+            while c >= 0:
+                lst.append(c)
+                c = trie.nxt[c]
+            if lst:
+                lst.sort(key=lambda x: trie.ch[x])
+                children[i] = lst
+
+        root_pairs = [(c, trie.root[c]) for c in range(65536) if trie.root[c] >= 0]
+        root_pairs.sort()
+
+        # Assign new ids in breadth-first order, children contiguous per node.
+        order_old = [0]
+        new_of = [0] * n
+        nid = 1
+        for _, old in root_pairs:
+            new_of[old] = nid
+            nid += 1
+            order_old.append(old)
+        head = 1
+        while head < len(order_old):
+            kids = children[order_old[head]]
+            if kids:
+                for k in kids:
+                    new_of[k] = len(order_old)
+                    order_old.append(k)
+            head += 1
+        assert len(order_old) == n, (len(order_old), n, "unreachable nodes")
+
+        # Bitvector: one 1 per child, one 0 closing each node's list.
+        bw = BitWriter()
+        zeros: list[int] = []
+        for new_id in range(n):
+            if new_id == 0:
+                deg = len(root_pairs)
+            else:
+                kids = children[order_old[new_id]]
+                deg = len(kids) if kids else 0
+            for _ in range(deg):
+                bw.bit(1)
+            zeros.append(bw.pos)
+            bw.bit(0)
+        bw.finish()
+
+        self.n = n
+        self.words = bw.words
+        self.zeros = zeros
+        self.samples = zeros[::SAMPLE]
+        self.order_old = order_old
+        self.new_of = new_of
+        self.root = [-1] * 65536
+        for c, old in root_pairs:
+            self.root[c] = new_of[old]
+
+        self.labels = [0] * n
+        self.meta = [0] * n
+        self.rank = [0] * n
+        for i in range(1, n):
+            old = order_old[i]
+            self.labels[i] = trie.ch[old]
+            self.meta[i] = (trie.flags[old] & 3) | ((trie.pos[old] & 0xF) << 2)
+            self.rank[i] = trie.rank[old]
+
+    # --- reference traversal over the stored arrays (generation checks) ---
+
+    def child_range(self, node: int) -> tuple[int, int]:
+        if node <= 0 or node >= self.n:
+            return (-1, 0)
+        # zeros[k-1] closes node k-1's list; zeros[k] closes node k's list.
+        z_cur = self.zeros[node - 1]
+        z_next = self.zeros[node]
+        first = z_cur - node + 2
+        count = z_next - z_cur - 1
+        return (first, count)
+
+    def child(self, node: int, c: int) -> int:
+        first, count = self.child_range(node)
+        if count <= 0:
+            return -1
+        lo, hi = first, first + count - 1
+        while lo <= hi:
+            mid = (lo + hi) >> 1
+            mc = self.labels[mid]
+            if mc < c:
+                lo = mid + 1
+            elif mc > c:
+                hi = mid - 1
+            else:
+                return mid
+        return -1
+
+    def lookup(self, word: str) -> int:
+        units = utf16_units(word)
+        if not units:
+            return -1
+        node = self.root[units[0]]
+        if node < 0:
+            return -1
+        for i in range(1, len(units)):
+            node = self.child(node, units[i])
+            if node < 0:
+                return -1
+        return node
+
+
+def pack_u24(values) -> bytes:
+    out = bytearray(len(values) * 3)
+    for i, v in enumerate(values):
+        out[3 * i] = (v >> 16) & 0xFF
+        out[3 * i + 1] = (v >> 8) & 0xFF
+        out[3 * i + 2] = v & 0xFF
+    return bytes(out)
+
+
 def main() -> int:
     jmdict_path = pick_input("jmdict.txt")
     jiten_path = pick_input("jiten_rank.txt")
@@ -299,47 +459,48 @@ def main() -> int:
     for s in IRREGULAR_STEMS:
         trie.insert(s, 0, False, True, -1, POS_VERB)
 
-    # Keep form table sorted by node id so DictBin.entryFor() can binary-search.
-    form_pairs = sorted(zip(form_node_ids, form_entry_ids))
+    # --- Convert to LOUDS and remap ids ---
+    louds = Louds(trie)
+    node_count = louds.n
+    form_pairs = sorted((louds.new_of[nid], eid) for nid, eid in zip(form_node_ids, form_entry_ids))
     form_node_ids = [p[0] for p in form_pairs]
     form_entry_ids = [p[1] for p in form_pairs]
 
-    # --- Write binary ---
-    node_count = trie.size
     entry_count = len(entry_conds)
     form_count = len(form_node_ids)
     assert entry_count < 65536, f"Too many entries: {entry_count}"
+    assert form_count < 65536, f"Too many forms: {form_count}"
+    assert len(entries_blob) < (1 << 24), "entry blob does not fit uint24 offsets"
+    assert node_count < (1 << 24), "node count does not fit uint24 form ids"
 
+    # --- Write binary ---
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     with open(out_path, "wb") as out:
-        # Magic
-        out.write(b"MKD3")
+        out.write(b"MKD4")
 
-        # -- Section 1: Trie --
+        # -- Section 1: LOUDS trie --
         out.write(struct.pack(">II", node_count, 65536))
-        # root[65536]
-        out.write(struct.pack(f">65536i", *trie.root))
-        # ch[nodeCount] as uint16
-        out.write(struct.pack(f">{node_count}H", *trie.ch[:node_count]))
-        # firstChild[nodeCount]
-        out.write(struct.pack(f">{node_count}i", *trie.first[:node_count]))
-        # nextSibling[nodeCount]
-        out.write(struct.pack(f">{node_count}i", *trie.nxt[:node_count]))
-        # flags[nodeCount]
-        out.write(bytes(trie.flags[:node_count]))
-        # pos[nodeCount]
-        out.write(bytes(trie.pos[:node_count]))
-        # rank[nodeCount]
-        out.write(struct.pack(f">{node_count}i", *trie.rank[:node_count]))
+        out.write(struct.pack(">65536i", *louds.root))
+        out.write(struct.pack(">I", len(louds.words)))
+        out.write(struct.pack(f">{len(louds.words)}I", *louds.words))
+        out.write(struct.pack(">II", len(louds.samples), SAMPLE))
+        out.write(struct.pack(f">{len(louds.samples)}I", *louds.samples))
+        out.write(struct.pack(f">{node_count}H", *louds.labels))
+        out.write(bytes(louds.meta))
+        out.write(pack_u24(louds.rank))
 
         # -- Section 2: JMDict entry table --
         out.write(struct.pack(">I", form_count))
-        out.write(struct.pack(f">{form_count}i", *form_node_ids))
+        out.write(pack_u24(form_node_ids))
         out.write(struct.pack(f">{form_count}H", *form_entry_ids))
         out.write(struct.pack(">I", entry_count))
-        out.write(struct.pack(f">{entry_count}i", *entry_conds))
-        out.write(bytes(entry_content))
-        out.write(struct.pack(f">{entry_count + 1}I", *entry_offsets))
+        out.write(struct.pack(f">{entry_count}H", *entry_conds))
+        content_bits = bytearray((entry_count + 7) // 8)
+        for i, v in enumerate(entry_content):
+            if v:
+                content_bits[i >> 3] |= 0x80 >> (i & 7)
+        out.write(content_bits)
+        out.write(pack_u24(entry_offsets))
         out.write(struct.pack(">I", len(entries_blob)))
         out.write(entries_blob)
 
@@ -347,35 +508,53 @@ def main() -> int:
     with open(out_path, "rb") as f:
         gz_bytes = len(zlib.compress(f.read(), level=9))
 
-    # --- Verification ---
+    # --- Verification against the reference trie ---
     test_words = ["猫", "食べる", "引っ越す", "人々", "ありがとう", "私", "走る", "美しい"]
     errors = 0
     for w in test_words:
-        units = utf16_units(w)
-        c0 = units[0]
-        node = trie.root[c0]
+        node = louds.lookup(w)
         if node < 0:
-            print(f"  VERIFY FAIL: {w} - root miss on {w[0]}")
+            print(f"  VERIFY FAIL: {w} - LOUDS miss")
             errors += 1
             continue
-        ok = True
-        for i in range(1, len(units)):
-            c = units[i]
-            child = trie.first[node]
-            while child >= 0 and trie.ch[child] != c:
-                child = trie.nxt[child]
-            if child < 0:
-                print(f"  VERIFY FAIL: {w} - miss at char {i} '{w[i]}'")
-                ok = False
-                errors += 1
-                break
-            node = child
-        if ok:
-            f = trie.flags[node]
-            r = trie.rank[node]
-            eid = trie.entry_id[node]
-            pcls = trie.pos[node]
-            print(f"  VERIFY OK: {w} -> node={node} flags={f} pos={pcls} rank={r} entry={eid}")
+        units = utf16_units(w)
+        old = trie.root[units[0]]
+        for u in units[1:]:
+            c = trie.first[old]
+            while c >= 0 and trie.ch[c] != u:
+                c = trie.nxt[c]
+            old = c
+        assert old >= 0
+        same = (louds.labels[node] == trie.ch[old]
+                and louds.meta[node] == ((trie.flags[old] & 3) | ((trie.pos[old] & 0xF) << 2))
+                and louds.rank[node] == trie.rank[old])
+        if not same:
+            print(f"  VERIFY FAIL: {w} - payload mismatch")
+            errors += 1
+            continue
+        first, count = louds.child_range(node)
+        print(f"  VERIFY OK: {w} -> node={node} flags={louds.meta[node] & 3} "
+              f"pos={(louds.meta[node] >> 2) & 0xF} rank={louds.rank[node]} "
+              f"children={count}@{first}")
+
+    # Random cross-check over the form table.
+    import random
+    rng = random.Random(1234)
+    sample_forms = list(seen_forms)
+    rng.shuffle(sample_forms)
+    for w in sample_forms[:3000]:
+        node = louds.lookup(w)
+        units = utf16_units(w)
+        old = trie.root[units[0]]
+        for u in units[1:]:
+            c = trie.first[old]
+            while c >= 0 and trie.ch[c] != u:
+                c = trie.nxt[c]
+            old = c
+        if node < 0 or old < 0 or louds.labels[node] != trie.ch[old]:
+            print(f"  RANDOM FAIL: {w}")
+            errors += 1
+            break
 
     print(
         f"\ndict.bin: nodes={node_count} forms={form_count} entries={entry_count} "
