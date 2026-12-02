@@ -20,11 +20,12 @@ import java.io.InputStream;
  *
  * <p>The JMDict entry table is offset-indexed: forms map to entry ids through
  * a sorted uint24 array and a packed {@code entryBlob}, and entry data is only
- * decoded when a lookup actually needs it.
+ * decoded when a lookup actually needs it. The full JMdict (219k entries,
+ * 467k forms) needs 24-bit form→entry ids and 32-bit blob offsets.
  */
 final class DictBin {
 
-    private static final int MAGIC = 0x4D4B4434; // "MKD4"
+    private static final int MAGIC = 0x4D4B4435; // "MKD5"
     static final byte FLAG_WORD = 1;
     static final byte FLAG_STEM = 2;
 
@@ -42,7 +43,7 @@ final class DictBin {
     int[] formToEntry;     // entry id for each JMdict form
     short[] entryConds;    // deinflection conditions bitmask per entry
     byte[] entryContent;   // one bit per entry: 1 = has a content POS
-    byte[] entryOffsets24; // uint24 byte offsets into entryBlob
+    int[] entryOffsets;    // byte offsets into entryBlob
     byte[] entryBlob;      // packed UTF-8: word\0reading\0pos\0glosses
 
     int nodeCount;
@@ -58,7 +59,9 @@ final class DictBin {
     static DictBin load(Context c) {
         try {
             InputStream is = c.getAssets().open("dict.bin");
-            DataInputStream in = new DataInputStream(is);
+            // Buffered: the loader does ~10M small reads on the full JMdict.
+            DataInputStream in = new DataInputStream(
+                    new java.io.BufferedInputStream(is, 1 << 16));
             try {
                 return read(in);
             } finally {
@@ -110,7 +113,11 @@ final class DictBin {
         in.readFully(d.formNodeId24);
 
         d.formToEntry = new int[d.formCount];
-        for (int i = 0; i < d.formCount; i++) d.formToEntry[i] = in.readUnsignedShort();
+        byte[] fe = new byte[3];
+        for (int i = 0; i < d.formCount; i++) {
+            in.readFully(fe);
+            d.formToEntry[i] = ((fe[0] & 0xFF) << 16) | ((fe[1] & 0xFF) << 8) | (fe[2] & 0xFF);
+        }
 
         d.entryCount = in.readInt();
         d.entryConds = new short[d.entryCount];
@@ -119,8 +126,8 @@ final class DictBin {
         d.entryContent = new byte[(d.entryCount + 7) / 8];
         in.readFully(d.entryContent);
 
-        d.entryOffsets24 = new byte[(d.entryCount + 1) * 3];
-        in.readFully(d.entryOffsets24);
+        d.entryOffsets = new int[d.entryCount + 1];
+        for (int i = 0; i <= d.entryCount; i++) d.entryOffsets[i] = in.readInt();
 
         int blobLen = in.readInt();
         d.entryBlob = new byte[blobLen];
@@ -251,8 +258,8 @@ final class DictBin {
      */
     String[] entryFields(int eid) {
         if (eid < 0 || eid >= entryCount) return null;
-        int from = u24(entryOffsets24, eid * 3);
-        int to = u24(entryOffsets24, (eid + 1) * 3);
+        int from = entryOffsets[eid];
+        int to = entryOffsets[eid + 1];
         if (from >= to || to > entryBlob.length) return null;
         try {
             String raw = new String(entryBlob, from, to - from, "UTF-8");

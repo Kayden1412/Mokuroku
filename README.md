@@ -20,7 +20,9 @@ Tapping a vocabulary word copies it, looks it up offline, or opens Jisho.
 Icons from [Lucide](https://lucide.dev/) (ISC License).
 
 Definitions are from [JMdict](https://www.edrdg.org/jmdict/edict_doc.html)
-(EDRDG, CC BY-SA 3.0); the embedded file contains the common-word subset.
+(EDRDG, CC BY-SA 3.0); the embedded file contains all 219k entries. Homographs
+are ordered so a surface form resolves to its most common entry (僕 is "I", not
+"servant").
 Person-name filtering uses a Bloom filter over kanji forms from
 [JMnedict](https://www.edrdg.org/enamdict/edict_doc.html) (EDRDG, CC BY-SA 4.0),
 regenerated with `scripts/gen_jmnedict_bloom.py`.

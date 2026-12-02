@@ -18,6 +18,8 @@ select0 sample index, with dense per-node payloads:
   * the LOUDS bitvector (2*N-1 bits) plus a select0 sample every SAMPLE
     nodes recovers (firstChild, childCount) with rank/select arithmetic;
   * flags+POS share one byte, Jiten rank is a 24-bit integer.
+  * form -> entry ids are 24-bit and entry blob offsets are 32-bit, so the
+    full JMdict (219k entries, 467k forms, ~19 MB of glosses) fits.
 
 That shrinks the trie from ~12.5 MB to ~5 MB at runtime.
 
@@ -40,11 +42,11 @@ Binary layout (big-endian):
   -- Section 2: JMDict entry table --
   formCount:      int32
   formNodeId:     uint24[formCount]    (sorted ascending)
-  formToEntry:    uint16[formCount]
+  formToEntry:    uint24[formCount]
   entryCount:     int32
   entryConds:     uint16[entryCount]   (deinflection bitmask)
   entryContent:   byte[(entryCount+7)/8] (bit per entry, MSB first)
-  entryOffsets:   uint24[entryCount + 1]
+  entryOffsets:   uint32[entryCount + 1]
   blobLen:        int32
   entryBlob:      byte[blobLen]  (UTF-8: word\0reading\0pos\0glosses per entry)
 """
@@ -468,15 +470,14 @@ def main() -> int:
 
     entry_count = len(entry_conds)
     form_count = len(form_node_ids)
-    assert entry_count < 65536, f"Too many entries: {entry_count}"
-    assert form_count < 65536, f"Too many forms: {form_count}"
-    assert len(entries_blob) < (1 << 24), "entry blob does not fit uint24 offsets"
+    assert entry_count < (1 << 24), f"Too many entries: {entry_count}"
+    assert form_count < (1 << 24), f"Too many forms: {form_count}"
     assert node_count < (1 << 24), "node count does not fit uint24 form ids"
 
     # --- Write binary ---
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     with open(out_path, "wb") as out:
-        out.write(b"MKD4")
+        out.write(b"MKD5")
 
         # -- Section 1: LOUDS trie --
         out.write(struct.pack(">II", node_count, 65536))
@@ -492,7 +493,7 @@ def main() -> int:
         # -- Section 2: JMDict entry table --
         out.write(struct.pack(">I", form_count))
         out.write(pack_u24(form_node_ids))
-        out.write(struct.pack(f">{form_count}H", *form_entry_ids))
+        out.write(pack_u24(form_entry_ids))
         out.write(struct.pack(">I", entry_count))
         out.write(struct.pack(f">{entry_count}H", *entry_conds))
         content_bits = bytearray((entry_count + 7) // 8)
@@ -500,7 +501,7 @@ def main() -> int:
             if v:
                 content_bits[i >> 3] |= 0x80 >> (i & 7)
         out.write(content_bits)
-        out.write(pack_u24(entry_offsets))
+        out.write(struct.pack(f">{len(entry_offsets)}I", *entry_offsets))
         out.write(struct.pack(">I", len(entries_blob)))
         out.write(entries_blob)
 

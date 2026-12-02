@@ -35,7 +35,7 @@ final class StorageDb extends SQLiteOpenHelper {
     private static final String PROFILES = "profiles";
     private static final String DB_NAME = "mokuroku.db";
     // Bump together with Library.CACHE_VERSION when the stored format changes.
-    private static final int DB_VERSION = 17;
+    private static final int DB_VERSION = 19;
     private static final int CHUNK_BYTES = 256 * 1024;
     private static final String KNOWN_OVERRIDES = "known_overrides";
     private static final String ANKI_KNOWN = "anki_known";
@@ -93,7 +93,6 @@ final class StorageDb extends SQLiteOpenHelper {
     }
 
     @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-        if (oldVersion >= 15) return;
         if (oldVersion < 9) {
             db.execSQL("DROP TABLE IF EXISTS " + CHUNKS);
             db.execSQL("DROP TABLE IF EXISTS " + BOOKS);
@@ -132,6 +131,15 @@ final class StorageDb extends SQLiteOpenHelper {
         if (oldVersion < 17) {
             // Restore occ/unique coverage to all keepable tokens; readable/i+1
             // remains content-word based.
+            db.execSQL("DELETE FROM " + COVERAGE);
+        }
+        if (oldVersion < 19) {
+            // The dictionary now holds the full JMdict (219k entries instead of
+            // 21k), so stored word lists were tokenized against a much smaller
+            // vocabulary. Homographs also resolve to their most common entry
+            // now (僕 is a pronoun, not "servant"), which changes POS and
+            // segmentation. Retokenize every book and drop the stale coverage.
+            retokenizeAll(db);
             db.execSQL("DELETE FROM " + COVERAGE);
         }
     }

@@ -1,27 +1,56 @@
 #!/usr/bin/env python3
-"""Build a compact embedded JMdict subset (common-word entries) for the app."""
+"""Build the embedded JMdict table (all entries) for the app.
+
+Entries are written most-common first. gen_dict_bin.py maps each surface form
+to the first entry that carries it, so this ordering decides which homograph a
+word gets: without it 僕 would resolve to 僕(しもべ, "servant") instead of
+僕(ぼく, "I") and every common form with a rare homograph would inherit the
+rare entry's part of speech and gloss.
+"""
 import gzip
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "JMdict_e.gz"
-OUT = ROOT / "jepubvocab" / "data" / "jmdict.txt"
-PRIORITY = {"ichi1", "news1", "spec1", "gai1"}
+OUT = ROOT / "data" / "jmdict.txt"
 
-OUT.parent.mkdir(parents=True, exist_ok=True)
-count = 0
-with gzip.open(SRC, "rb") as src, OUT.open("w", encoding="utf-8", newline="\n") as out:
+
+def priority_score(pri: set[str]) -> int:
+    """Rough commonness of an entry, used to order homographs."""
+    score = 0
+    if "ichi1" in pri:
+        score = max(score, 1000)
+    if "news1" in pri:
+        score = max(score, 900)
+    if "spec1" in pri:
+        score = max(score, 800)
+    if "gai1" in pri:
+        score = max(score, 700)
+    for p in pri:
+        if len(p) == 4 and p.startswith("nf") and p[2:].isdigit():
+            score = max(score, 600 - int(p[2:]))
+    if "ichi2" in pri:
+        score = max(score, 500)
+    if "news2" in pri:
+        score = max(score, 400)
+    if "spec2" in pri:
+        score = max(score, 300)
+    if "gai2" in pri:
+        score = max(score, 200)
+    return score
+
+
+entries = []
+with gzip.open(SRC, "rb") as src:
     for _, el in ET.iterparse(src, events=("end",)):
         if el.tag != "entry":
             continue
-        pri = {p.text for p in el.findall("./ke_pri") + el.findall("./r_ele/re_pri") if p.text}
-        if pri & PRIORITY:
-            forms = [k.text for k in el.findall("./k_ele/keb") if k.text]
-            readings = [r.text for r in el.findall("./r_ele/reb") if r.text]
-            if not readings:
-                el.clear()
-                continue
+        forms = [k.text for k in el.findall("./k_ele/keb") if k.text]
+        readings = [r.text for r in el.findall("./r_ele/reb") if r.text]
+        if readings:
+            pri = {p.text for p in el.iter("ke_pri") if p.text}
+            pri |= {p.text for p in el.iter("re_pri") if p.text}
             pos = []
             glosses = []
             for sense in el.findall("./sense"):
@@ -36,14 +65,20 @@ with gzip.open(SRC, "rb") as src, OUT.open("w", encoding="utf-8", newline="\n") 
                         break
                 if len(glosses) >= 3:
                     break
-            fields = [
+            entries.append((priority_score(pri), [
                 ",".join(forms + readings),
                 readings[0],
                 ",".join(pos),
                 "\x1f".join(glosses),
-            ]
-            out.write("\t".join(fields) + "\n")
-            count += 1
+            ]))
         el.clear()
 
-print("entries=%d bytes=%d" % (count, OUT.stat().st_size))
+# Stable sort: common entries first, ties keep dictionary (ent_seq) order.
+entries.sort(key=lambda e: -e[0])
+
+OUT.parent.mkdir(parents=True, exist_ok=True)
+with OUT.open("w", encoding="utf-8", newline="\n") as out:
+    for _, fields in entries:
+        out.write("\t".join(fields) + "\n")
+
+print("entries=%d bytes=%d" % (len(entries), OUT.stat().st_size))
