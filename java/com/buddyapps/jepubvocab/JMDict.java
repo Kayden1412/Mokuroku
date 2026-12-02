@@ -61,6 +61,10 @@ final class JMDict {
     private static DictBin dict;
     private static boolean attempted;
     private static final HashMap<String, String> READINGS = new HashMap<String, String>();
+    // Caches lemma-to-content-form mapping: coverage checks this for every word
+    // of every sentence, and deinflection is too costly to repeat.
+    private static final HashMap<String, String> SIM_FORM_CACHE =
+            new HashMap<String, String>();
 
     private JMDict() { }
 
@@ -158,12 +162,24 @@ final class JMDict {
      */
     static String similarityForm(String word) {
         if (dict == null || word == null || word.isEmpty()) return word;
-        List<Hit> hits = exact(word);
-        if (hits.isEmpty()) return word;
-        for (Hit h : hits) {
-            if (h.entry.contentWord) return h.entry.word;
+        synchronized (SIM_FORM_CACHE) {
+            if (SIM_FORM_CACHE.containsKey(word)) return SIM_FORM_CACHE.get(word);
         }
-        return null;
+        String result;
+        List<Hit> hits = exact(word);
+        if (hits.isEmpty()) {
+            result = word;
+        } else {
+            result = null;
+            for (Hit h : hits) {
+                if (h.entry.contentWord) { result = h.entry.word; break; }
+            }
+        }
+        synchronized (SIM_FORM_CACHE) {
+            if (SIM_FORM_CACHE.size() >= 16384) SIM_FORM_CACHE.clear();
+            SIM_FORM_CACHE.put(word, result);
+        }
+        return result;
     }
 
     private static boolean hasContentPos(String[] pos) {

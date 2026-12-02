@@ -95,7 +95,20 @@ public final class Library {
         profileGramNorm = new double[0];
         profileEmbed = new double[0][];
         profilesReady = false;
+        for (BookInfo b : books) b.coverage = null;
     }
+
+    static synchronized void invalidateCoverage(Context c) {
+        ensureDb(c);
+        db.clearCoverage();
+        for (BookInfo b : books) b.coverage = null;
+        coverageGeneration.incrementAndGet();
+    }
+
+    private static final java.util.concurrent.atomic.AtomicInteger coverageGeneration =
+            new java.util.concurrent.atomic.AtomicInteger();
+
+    static int coverageGeneration() { return coverageGeneration.get(); }
 
     /**
      * Loads only metadata at launch. Dictionaries, page text and similarity
@@ -502,6 +515,125 @@ public final class Library {
     /** Unique word count from metadata; no book bodies are loaded for this. */
     public static int totalVocab() {
         return totalVocabCount < 0 ? 0 : totalVocabCount;
+    }
+
+    public static Coverage coverageFor(Context c, BookInfo meta) {
+        if (meta == null) return new Coverage();
+        if (meta.coverage != null) return meta.coverage;
+        // Nothing is marked known yet: every book would be 0%, so don't spend
+        // time loading bodies just to cache that.
+        if (!KnownWords.hasAnyKnown(c)) return new Coverage();
+        ensureDb(c);
+        ensureDictionaries(c);
+        Coverage cached;
+        synchronized (Library.class) {
+            cached = db.loadCoverage(meta.fileName);
+        }
+        if (cached != null) { meta.coverage = cached; return cached; }
+        Map<String, Integer> known = KnownWords.effectiveMap(c);
+        return computeAndCacheCoverage(c, meta, known, coverageGeneration.get());
+    }
+
+    static Coverage computeAndCacheCoverage(Context c, BookInfo meta, Map<String, Integer> known, int generation) {
+        if (meta == null) return new Coverage();
+        synchronized (Library.class) {
+            if (meta.coverage != null) return meta.coverage;
+        }
+        BookInfo full;
+        synchronized (Library.class) {
+            full = meta.loaded ? meta : db.loadBook(meta.fileName);
+        }
+        if (full == null) return new Coverage();
+        ensureDictionaries(c);
+        Coverage cov = computeCoverageWithKnown(full, known);
+        synchronized (Library.class) {
+            if (generation == coverageGeneration.get()) {
+                meta.coverage = cov;
+                db.saveCoverage(meta.fileName, cov);
+            }
+        }
+        return cov;
+    }
+
+    public static Coverage computeCoverage(Context c, BookInfo book) {
+        if (book == null) return new Coverage();
+        ensureDictionaries(c);
+        return computeCoverageWithKnown(book, KnownWords.effectiveMap(c));
+    }
+
+    static Coverage computeCoverageWithKnown(BookInfo book, Map<String, Integer> known) {
+        Coverage cov = new Coverage();
+        if (book == null) return cov;
+        HashMap<String, Integer> vocab = book.vocabMap != null ? book.vocabMap : new HashMap<String, Integer>();
+        HashMap<String, Integer> localState = new HashMap<String, Integer>(vocab.size() * 2);
+        for (Map.Entry<String, Integer> e : vocab.entrySet()) {
+            String w = e.getKey();
+            int count = e.getValue() == null ? 0 : e.getValue();
+            cov.uniTotal++;
+            cov.occTotal += count;
+            int st = resolveState(known, localState, w);
+            if (st == KnownWords.MATURE) {
+                cov.matureUni++; cov.matureOcc += count; cov.totalUni++; cov.totalOcc += count;
+            } else if (st == KnownWords.YOUNG) {
+                cov.youngUni++; cov.youngOcc += count; cov.totalUni++; cov.totalOcc += count;
+            }
+        }
+        computeSentenceCoverage(book, known, localState, cov);
+        return cov;
+    }
+
+    private static int resolveState(Map<String, Integer> known, Map<String, Integer> local, String word) {
+        if (word == null) return KnownWords.UNKNOWN;
+        Integer cached = local.get(word);
+        if (cached != null) return cached;
+        int st = KnownWords.stateFromMap(known, word);
+        local.put(word, st);
+        return st;
+    }
+
+    private static void computeSentenceCoverage(BookInfo book, final Map<String, Integer> known,
+                                                final Map<String, Integer> local, Coverage cov) {
+        if (book.pages == null) return;
+        Tokenizer.RubyHints hints = Tokenizer.RubyHints.of(book.ruby);
+        for (PageInfo p : book.pages) {
+            if (p == null || p.text == null) continue;
+            List<String> sentences = splitSentences(p.text);
+            for (String s : sentences) {
+                if (s == null) continue;
+                final int[] unknown = {0};
+                final int[] content = {0};
+                Tokenizer.tokenize(s, hints, new Tokenizer.TokenConsumer() {
+                    @Override public void onToken(String word, int startOffset) {
+                        if (!Tokenizer.isKeepableWord(word)) return;
+                        if (!JMDict.isContentWord(word)) return;
+                        content[0]++;
+                        if (resolveState(known, local, word) == KnownWords.UNKNOWN) unknown[0]++;
+                    }
+                });
+                if (content[0] == 0) continue;
+                cov.sentTotal++;
+                if (unknown[0] == 0) cov.readableSent++;
+                else if (unknown[0] == 1) cov.i1Sent++;
+            }
+        }
+    }
+
+    private static List<String> splitSentences(String text) {
+        ArrayList<String> out = new ArrayList<String>();
+        if (text == null) return out;
+        StringBuilder cur = new StringBuilder();
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            cur.append(c);
+            if (c == '。' || c == '！' || c == '？' || c == '!' || c == '?' || c == '\n') {
+                String s = cur.toString().trim();
+                if (!s.isEmpty()) out.add(s);
+                cur.setLength(0);
+            }
+        }
+        String tail = cur.toString().trim();
+        if (!tail.isEmpty()) out.add(tail);
+        return out;
     }
 
     /** Builds the tiny row used by the Library list and by sorting. */
@@ -1717,6 +1849,8 @@ public final class Library {
         public HashMap<String, Integer> grams = new HashMap<String, Integer>();
         // Ruby base -> reading captured at import (null for books imported before v1.39).
         public HashMap<String, String> ruby;
+        // Cached coverage computed against current known-word state.
+        public transient Coverage coverage;
 
         public String summary() {
             int pages = pageCount > 0 ? pageCount : this.pages.size();
@@ -1795,6 +1929,32 @@ public final class Library {
             this.count = count;
             this.snippet = snippet == null ? "" : snippet;
         }
+    }
+
+    public static final class Coverage implements Serializable {
+        private static final long serialVersionUID = 1L;
+        public int matureOcc;
+        public int youngOcc;
+        public int totalOcc;
+        public int occTotal;
+        public int matureUni;
+        public int youngUni;
+        public int totalUni;
+        public int uniTotal;
+        public int readableSent;
+        public int i1Sent;
+        public int sentTotal;
+
+        public double matureOccPct() { return pct(matureOcc, occTotal); }
+        public double youngOccPct() { return pct(youngOcc, occTotal); }
+        public double totalOccPct() { return pct(totalOcc, occTotal); }
+        public double matureUniPct() { return pct(matureUni, uniTotal); }
+        public double youngUniPct() { return pct(youngUni, uniTotal); }
+        public double totalUniPct() { return pct(totalUni, uniTotal); }
+        public double readablePct() { return pct(readableSent, sentTotal); }
+        public double i1Pct() { return pct(i1Sent, sentTotal); }
+        private static double pct(int n, int d) { return d <= 0 ? 0.0 : (n * 100.0) / d; }
+        public boolean hasData() { return occTotal > 0 || uniTotal > 0 || sentTotal > 0; }
     }
 
     public static class SimilarInfo implements Serializable, Comparable<SimilarInfo> {

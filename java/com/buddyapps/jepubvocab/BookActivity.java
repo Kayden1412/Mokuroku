@@ -61,7 +61,11 @@ public class BookActivity extends Activity {
             subtitle += "  ·  " + book.author.trim();
         }
         subtitle += "  ·  " + book.summary();
-        heading.addView(Ui.label(this, subtitle, 11, Ui.secondary(this), false));
+        final TextView statsLabel = Ui.label(this, subtitle, 11, Ui.secondary(this), false);
+        heading.addView(statsLabel);
+        final TextView covLabel = Ui.label(this, "", 11, Ui.green(this), false);
+        covLabel.setVisibility(View.GONE);
+        heading.addView(covLabel);
         header.addView(heading, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         root.addView(header);
@@ -164,6 +168,7 @@ public class BookActivity extends Activity {
         final Library.BookInfo source = book;
         new Thread(new Runnable() {
             @Override public void run() {
+                final Library.Coverage cov = Library.coverageFor(BookActivity.this, source);
                 final List<Library.SimilarInfo> found;
                 try {
                     found = Library.similarToBook(BookActivity.this, source);
@@ -171,6 +176,7 @@ public class BookActivity extends Activity {
                     runOnUiThread(new Runnable() {
                         @Override public void run() {
                             if (isFinishing()) return;
+                            showCoverage(covLabel, cov);
                             computingSimilar = false;
                             applyFilter();
                         }
@@ -180,6 +186,7 @@ public class BookActivity extends Activity {
                 runOnUiThread(new Runnable() {
                     @Override public void run() {
                         if (isFinishing()) return;
+                        showCoverage(covLabel, cov);
                         allSimilar = found;
                         computingSimilar = false;
                         applyFilter();
@@ -212,6 +219,12 @@ public class BookActivity extends Activity {
                 emptyNote.setText(note);
             }
         }
+    }
+
+    private static void showCoverage(TextView label, Library.Coverage cov) {
+        String text = Ui.coverageSummary(cov);
+        label.setText(text);
+        label.setVisibility(text.isEmpty() ? View.GONE : View.VISIBLE);
     }
 
     private void updateAuthorButton() {

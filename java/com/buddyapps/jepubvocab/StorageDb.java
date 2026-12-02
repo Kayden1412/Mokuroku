@@ -35,8 +35,11 @@ final class StorageDb extends SQLiteOpenHelper {
     private static final String PROFILES = "profiles";
     private static final String DB_NAME = "mokuroku.db";
     // Bump together with Library.CACHE_VERSION when the stored format changes.
-    private static final int DB_VERSION = 13;
+    private static final int DB_VERSION = 17;
     private static final int CHUNK_BYTES = 256 * 1024;
+    private static final String KNOWN_OVERRIDES = "known_overrides";
+    private static final String ANKI_KNOWN = "anki_known";
+    private static final String COVERAGE = "coverage";
 
     private final Context appContext;
 
@@ -50,6 +53,8 @@ final class StorageDb extends SQLiteOpenHelper {
         createBooks(db);
         createChunks(db);
         createProfiles(db);
+        createKnownTables(db);
+        createCoverage(db);
     }
 
     private static void createBooks(SQLiteDatabase db) {
@@ -72,27 +77,62 @@ final class StorageDb extends SQLiteOpenHelper {
         db.execSQL("CREATE INDEX profile_lookup ON " + PROFILES + " (book_id)");
     }
 
+    private static void createKnownTables(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE " + KNOWN_OVERRIDES
+                + " (word TEXT PRIMARY KEY, state INTEGER NOT NULL)");
+        db.execSQL("CREATE TABLE " + ANKI_KNOWN
+                + " (word TEXT PRIMARY KEY, state INTEGER NOT NULL)");
+    }
+
+    private static void createCoverage(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE " + COVERAGE
+                + " (name TEXT PRIMARY KEY, mature_occ INTEGER, young_occ INTEGER,"
+                + " total_occ INTEGER, occ_total INTEGER, mature_uni INTEGER,"
+                + " young_uni INTEGER, total_uni INTEGER, uni_total INTEGER,"
+                + " readable_sent INTEGER, i1_sent INTEGER, sent_total INTEGER)");
+    }
+
     @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-        if (oldVersion >= 13) return;
+        if (oldVersion >= 15) return;
         if (oldVersion < 9) {
             db.execSQL("DROP TABLE IF EXISTS " + CHUNKS);
             db.execSQL("DROP TABLE IF EXISTS " + BOOKS);
             db.execSQL("DROP TABLE IF EXISTS " + PROFILES);
+            db.execSQL("DROP TABLE IF EXISTS " + KNOWN_OVERRIDES);
+            db.execSQL("DROP TABLE IF EXISTS " + ANKI_KNOWN);
+            db.execSQL("DROP TABLE IF EXISTS " + COVERAGE);
             onCreate(db);
             return;
         }
         if (oldVersion < 10) {
-            // v9 -> v10 keeps every parsed book and derives the new metadata row
-            // from the stored body. One slow upgrade is cheaper than reparsing.
             db.execSQL("ALTER TABLE " + BOOKS + " ADD COLUMN meta BLOB");
             createProfiles(db);
             populateMeta(db);
         }
         if (oldVersion < 13) {
-            // v1.39 tokenizer (POS transitions, contractions, elongation and
-            // furigana hints) and the v1.43.2 LOUDS dictionary: existing text
-            // is retokenized in place so stored vocabulary is rebuilt.
             retokenizeAll(db);
+        }
+        if (oldVersion < 14) {
+            db.execSQL("DROP TABLE IF EXISTS " + KNOWN_OVERRIDES);
+            db.execSQL("DROP TABLE IF EXISTS " + ANKI_KNOWN);
+            db.execSQL("DROP TABLE IF EXISTS " + COVERAGE);
+            createKnownTables(db);
+            createCoverage(db);
+        }
+        if (oldVersion < 15) {
+            // Sentence coverage now ignores particles and other non-content
+            // tokens, so old cached numbers are not comparable.
+            db.execSQL("DELETE FROM " + COVERAGE);
+        }
+        if (oldVersion < 16) {
+            // Coverage computation bug could cache 0 readable/i+1 when JMDict
+            // was not loaded in background workers; recompute.
+            db.execSQL("DELETE FROM " + COVERAGE);
+        }
+        if (oldVersion < 17) {
+            // Restore occ/unique coverage to all keepable tokens; readable/i+1
+            // remains content-word based.
+            db.execSQL("DELETE FROM " + COVERAGE);
         }
     }
 
@@ -513,6 +553,110 @@ final class StorageDb extends SQLiteOpenHelper {
         db.delete(CHUNKS, null, null);
         db.delete(PROFILES, null, null);
         db.delete(BOOKS, null, null);
+        db.delete(COVERAGE, null, null);
+    }
+
+    // --------------------------------------------------------------- known words
+
+    synchronized HashMap<String, Integer> loadKnownOverrides() {
+        HashMap<String, Integer> out = new HashMap<String, Integer>();
+        Cursor c = getReadableDatabase().query(KNOWN_OVERRIDES,
+                new String[]{"word", "state"}, null, null, null, null, null);
+        try {
+            while (c.moveToNext()) out.put(c.getString(0), c.getInt(1));
+        } finally { c.close(); }
+        return out;
+    }
+
+    synchronized HashMap<String, Integer> loadAnkiKnown() {
+        HashMap<String, Integer> out = new HashMap<String, Integer>();
+        Cursor c = getReadableDatabase().query(ANKI_KNOWN,
+                new String[]{"word", "state"}, null, null, null, null, null);
+        try {
+            while (c.moveToNext()) out.put(c.getString(0), c.getInt(1));
+        } finally { c.close(); }
+        return out;
+    }
+
+    synchronized void putKnownOverride(String word, int state) {
+        SQLiteDatabase db = getWritableDatabase();
+        if (state <= 0) {
+            db.delete(KNOWN_OVERRIDES, "word=?", new String[]{word});
+        } else {
+            ContentValues cv = new ContentValues();
+            cv.put("word", word);
+            cv.put("state", state);
+            db.insertWithOnConflict(KNOWN_OVERRIDES, null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+        }
+        db.delete(COVERAGE, null, null);
+    }
+
+    synchronized void replaceAnkiKnown(HashMap<String, Integer> states) {
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        android.database.sqlite.SQLiteStatement ins = null;
+        try {
+            db.delete(ANKI_KNOWN, null, null);
+            ins = db.compileStatement("INSERT OR REPLACE INTO " + ANKI_KNOWN + " (word,state) VALUES(?,?)");
+            for (Map.Entry<String, Integer> e : states.entrySet()) {
+                if (e.getKey() == null || e.getValue() == null || e.getValue() <= 0) continue;
+                ins.clearBindings();
+                ins.bindString(1, e.getKey());
+                ins.bindLong(2, e.getValue());
+                ins.executeInsert();
+            }
+            db.delete(COVERAGE, null, null);
+            db.setTransactionSuccessful();
+        } finally {
+            if (ins != null) ins.close();
+            db.endTransaction();
+        }
+    }
+
+    // ---------------------------------------------------------------- coverage
+
+    synchronized void saveCoverage(String name, Library.Coverage cov) {
+        if (name == null || cov == null) return;
+        SQLiteDatabase db = getWritableDatabase();
+        ContentValues cv = new ContentValues();
+        cv.put("name", name);
+        cv.put("mature_occ", cov.matureOcc);
+        cv.put("young_occ", cov.youngOcc);
+        cv.put("total_occ", cov.totalOcc);
+        cv.put("occ_total", cov.occTotal);
+        cv.put("mature_uni", cov.matureUni);
+        cv.put("young_uni", cov.youngUni);
+        cv.put("total_uni", cov.totalUni);
+        cv.put("uni_total", cov.uniTotal);
+        cv.put("readable_sent", cov.readableSent);
+        cv.put("i1_sent", cov.i1Sent);
+        cv.put("sent_total", cov.sentTotal);
+        db.insertWithOnConflict(COVERAGE, null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+    }
+
+    synchronized Library.Coverage loadCoverage(String name) {
+        Cursor c = getReadableDatabase().query(COVERAGE, null, "name=?",
+                new String[]{name}, null, null, null);
+        try {
+            if (!c.moveToFirst()) return null;
+            Library.Coverage cov = new Library.Coverage();
+            cov.matureOcc = c.getInt(c.getColumnIndexOrThrow("mature_occ"));
+            cov.youngOcc = c.getInt(c.getColumnIndexOrThrow("young_occ"));
+            cov.totalOcc = c.getInt(c.getColumnIndexOrThrow("total_occ"));
+            cov.occTotal = c.getInt(c.getColumnIndexOrThrow("occ_total"));
+            cov.matureUni = c.getInt(c.getColumnIndexOrThrow("mature_uni"));
+            cov.youngUni = c.getInt(c.getColumnIndexOrThrow("young_uni"));
+            cov.totalUni = c.getInt(c.getColumnIndexOrThrow("total_uni"));
+            cov.uniTotal = c.getInt(c.getColumnIndexOrThrow("uni_total"));
+            cov.readableSent = c.getInt(c.getColumnIndexOrThrow("readable_sent"));
+            cov.i1Sent = c.getInt(c.getColumnIndexOrThrow("i1_sent"));
+            cov.sentTotal = c.getInt(c.getColumnIndexOrThrow("sent_total"));
+            return cov;
+        } finally { c.close(); }
+    }
+
+    synchronized void clearCoverage() {
+        getWritableDatabase().delete(COVERAGE, null, null);
     }
 
     synchronized void checkpoint() {

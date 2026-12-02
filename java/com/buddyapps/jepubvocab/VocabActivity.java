@@ -157,7 +157,12 @@ public class VocabActivity extends Activity {
                     row.addView(holder.snippet);
                     row.setTag(holder);
                 }
-                holder.word.setText(v.word + "    ×" + Ui.num(v.count));
+                int st = KnownWords.state(VocabActivity.this, v.word);
+                String mark = st == KnownWords.MATURE ? "  [mature]" : st == KnownWords.YOUNG ? "  [young]" : "";
+                holder.word.setText(v.word + "    ×" + Ui.num(v.count) + mark);
+                if (st == KnownWords.MATURE) holder.word.setTextColor(Ui.green(VocabActivity.this));
+                else if (st == KnownWords.YOUNG) holder.word.setTextColor(Ui.blue(VocabActivity.this));
+                else holder.word.setTextColor(Ui.primary(VocabActivity.this));
                 if (v.snippet == null || v.snippet.isEmpty()) {
                     holder.snippet.setVisibility(View.GONE);
                 } else {
@@ -170,8 +175,12 @@ public class VocabActivity extends Activity {
         list.setAdapter(adapter);
         list.setOnItemClickListener(new AdapterView.OnItemClickListener() {
             @Override public void onItemClick(AdapterView<?> p, View v, int pos, long id) {
-                Library.VocabEntry entry = entries.get(pos);
-                Ui.wordDialog(VocabActivity.this, entry.word, entry.snippet);
+                final Library.VocabEntry entry = entries.get(pos);
+                Ui.wordDialog(VocabActivity.this, entry.word, entry.snippet, new Runnable() {
+                    @Override public void run() {
+                        if (adapter != null) adapter.notifyDataSetChanged();
+                    }
+                });
             }
         });
         root.addView(list);

@@ -3,6 +3,7 @@ package com.buddyapps.jepubvocab;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.ProgressDialog;
+import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -44,7 +45,8 @@ public class MainActivity extends Activity {
     private static final int REQ_IMPORT = 44;
     private static final String[] VIEW_NAMES = {"Card", "List", "Grid"};
     private static final String[] SORT_NAMES = {
-            "Name", "Time added", "Characters", "Words", "Dialogue", "Avg sentence length"};
+            "Name", "Time added", "Characters", "Words", "Dialogue", "Avg sentence length",
+            "Coverage (occ)", "Coverage (words)", "Readable %", "i+1 sentences"};
 
     private SharedPreferences prefs;
     private int viewMode;
@@ -294,6 +296,12 @@ public class MainActivity extends Activity {
         box.addView(smallButton("Import backup…", new View.OnClickListener() {
             @Override public void onClick(View v) { confirmImportBackup(); }
         }));
+        box.addView(smallButton("Configure Anki coverage…", new View.OnClickListener() {
+            @Override public void onClick(View v) { configureAnki(); }
+        }));
+        box.addView(smallButton("Sync Anki coverage", new View.OnClickListener() {
+            @Override public void onClick(View v) { syncAnki(); }
+        }));
         box.addView(smallButton("Delete all computed data",
                 new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -362,6 +370,84 @@ public class MainActivity extends Activity {
                 .show();
     }
 
+    private java.util.concurrent.atomic.AtomicInteger coverageWorkerId =
+            new java.util.concurrent.atomic.AtomicInteger();
+
+    private void loadCoverageAsync() {
+        final ArrayList<Library.BookInfo> snapshot = new ArrayList<Library.BookInfo>(displayed);
+        boolean missing = false;
+        for (Library.BookInfo b : snapshot) {
+            if (b.coverage == null) { missing = true; break; }
+        }
+        if (!missing) return;
+        final int workerId = coverageWorkerId.incrementAndGet();
+        final int generation = Library.coverageGeneration();
+        final Context app = getApplicationContext();
+        final int sortAtStart = sortMode;
+        new Thread(new Runnable() {
+            @Override public void run() {
+                KnownWords.ensureLoaded(app);
+                final java.util.Map<String, Integer> known = KnownWords.effectiveMap(app);
+                if (known.isEmpty()) return;
+                final java.util.concurrent.atomic.AtomicInteger changed = new java.util.concurrent.atomic.AtomicInteger();
+                final java.util.concurrent.atomic.AtomicInteger done = new java.util.concurrent.atomic.AtomicInteger();
+                int workers = Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors()));
+                workers = Math.min(workers, snapshot.size());
+                final java.util.concurrent.atomic.AtomicInteger next = new java.util.concurrent.atomic.AtomicInteger();
+                Thread[] threads = new Thread[workers];
+                for (int t = 0; t < workers; t++) {
+                    threads[t] = new Thread(new Runnable() {
+                        @Override public void run() {
+                            while (true) {
+                                if (isFinishing()) return;
+                                if (workerId != coverageWorkerId.get()) return;
+                                if (generation != Library.coverageGeneration()) return;
+                                int i = next.getAndIncrement();
+                                if (i >= snapshot.size()) return;
+                                Library.BookInfo b = snapshot.get(i);
+                                if (b.coverage == null) {
+                                    try {
+                                        Library.computeAndCacheCoverage(app, b, known, generation);
+                                        changed.incrementAndGet();
+                                    } catch (Throwable ignored) { }
+                                }
+                                int finished = done.incrementAndGet();
+                                if (finished % 3 == 0 || finished == snapshot.size()) {
+                                    final int p = finished;
+                                    runOnUiThread(new Runnable() {
+                                        @Override public void run() {
+                                            if (isFinishing() || info == null) return;
+                                            if (workerId != coverageWorkerId.get()) return;
+                                            if (sortMode >= 6) info.setText("Computing coverage… " + p + " / " + snapshot.size());
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    }, "coverage-" + t);
+                    threads[t].start();
+                }
+                for (Thread t : threads) {
+                    try { t.join(); } catch (InterruptedException ignored) { }
+                }
+                final boolean any = changed.get() > 0;
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        if (isFinishing()) return;
+                        if (workerId != coverageWorkerId.get()) return;
+                        if (any && sortMode >= 6 && sortMode == sortAtStart) refresh();
+                        else if (any) {
+                            if (listAdapter != null) listAdapter.notifyDataSetChanged();
+                            if (gridAdapter != null) gridAdapter.notifyDataSetChanged();
+                        } else if (sortMode >= 6) {
+                            refresh();
+                        }
+                    }
+                });
+            }
+        }, "coverage-main").start();
+    }
+
     private void refreshStorage() {
         if (storageSummary == null || storageList == null) return;
         File dir = Library.booksDir(this);
@@ -376,10 +462,14 @@ public class MainActivity extends Activity {
                 }
             }
         }
+        int[] knownCounts = KnownWords.counts(this);
         storageSummary.setText(Ui.num(Library.computedCount(this)) + " parsed books  ·  "
                 + Ui.size(Library.computedBytes(this)) + " computed  ·  "
                 + Ui.num(epubCount) + " copied EPUBs, " + Ui.size(epubBytes)
-                + "  ·  database " + Ui.size(Library.databaseBytes(this)));
+                + "  ·  database " + Ui.size(Library.databaseBytes(this))
+                + "\nAnki known words: " + Ui.num(knownCounts[0] + knownCounts[1])
+                + " (" + Ui.num(knownCounts[0]) + " mature · " + Ui.num(knownCounts[1])
+                + " young)  ·  manual " + Ui.num(knownCounts[2]));
 
         storageList.removeAllViews();
         HashSet<String> shown = new HashSet<String>();
@@ -570,6 +660,10 @@ public class MainActivity extends Activity {
         return out.toString();
     }
 
+    private static Library.Coverage cov(Library.BookInfo b) {
+        return b != null && b.coverage != null ? b.coverage : new Library.Coverage();
+    }
+
     private boolean matches(Library.BookInfo book, String query) {
         String q = normalize(query);
         if (q.isEmpty()) return true;
@@ -597,12 +691,13 @@ public class MainActivity extends Activity {
                 int result;
                 if (sort == 1) result = Long.compare(a.addedAt, b.addedAt);
                 else if (sort == 2) result = Long.compare(a.charCount, b.charCount);
-                else if (sort == 3) result = Integer.compare(
-                        a.vocab.size(), b.vocab.size());
-                else if (sort == 4) result = Double.compare(
-                        a.dialoguePercent, b.dialoguePercent);
-                else if (sort == 5) result = Double.compare(
-                        a.avgSentenceLength, b.avgSentenceLength);
+                else if (sort == 3) result = Integer.compare(a.vocabCount, b.vocabCount);
+                else if (sort == 4) result = Double.compare(a.dialoguePercent, b.dialoguePercent);
+                else if (sort == 5) result = Double.compare(a.avgSentenceLength, b.avgSentenceLength);
+                else if (sort == 6) result = Double.compare(cov(a).totalOccPct(), cov(b).totalOccPct());
+                else if (sort == 7) result = Double.compare(cov(a).totalUniPct(), cov(b).totalUniPct());
+                else if (sort == 8) result = Double.compare(cov(a).readablePct(), cov(b).readablePct());
+                else if (sort == 9) result = Integer.compare(cov(a).i1Sent, cov(b).i1Sent);
                 else result = a.title.compareToIgnoreCase(b.title);
                 return sortDescending ? -result : result;
             }
@@ -613,6 +708,10 @@ public class MainActivity extends Activity {
                 + Ui.num(Library.totalVocab()) + " unique words  ·  showing "
                 + Ui.num(displayed.size()));
         refreshStorage();
+        // Coverage needs the full text of every book, so only build it when
+        // the user actually orders by a coverage key.
+        if (sortMode >= 6) loadCoverageAsync();
+        else coverageWorkerId.incrementAndGet();
     }
 
     private void pick() {
@@ -635,6 +734,17 @@ public class MainActivity extends Activity {
                 startActivityForResult(fallback, PICK_EPUBS);
             } catch (Exception e2) {
                 Toast.makeText(this, "No file picker available", Toast.LENGTH_SHORT).show();
+            }
+        }
+    }
+
+    @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_ANKI_PERMISSION) {
+            if (grantResults.length > 0 && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                configureAnki();
+            } else {
+                Toast.makeText(this, "Anki permission is needed for coverage sync", Toast.LENGTH_LONG).show();
             }
         }
     }
@@ -772,6 +882,7 @@ public class MainActivity extends Activity {
                         in.close();
                     }
                     Library.rebuild(MainActivity.this);
+                    KnownWords.invalidate();
                 } catch (Throwable e) {
                     failure[0] = e;
                 }
@@ -780,6 +891,7 @@ public class MainActivity extends Activity {
                         progress.dismiss();
                         if (failure[0] == null) {
                             reloadPrefs();
+                            KnownWords.invalidate();
                             refresh();
                             Toast.makeText(MainActivity.this, "Backup imported",
                                     Toast.LENGTH_LONG).show();
@@ -789,6 +901,180 @@ public class MainActivity extends Activity {
                             Toast.makeText(MainActivity.this,
                                     "Import failed: " + failure[0].getMessage(),
                                     Toast.LENGTH_LONG).show();
+                        }
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private static final int REQ_ANKI_PERMISSION = 45;
+
+    private void configureAnki() {
+        if (checkSelfPermission(Anki.PERMISSION) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Anki.PERMISSION}, REQ_ANKI_PERMISSION);
+            return;
+        }
+        if (!Anki.isAvailable(this)) {
+            Toast.makeText(this, "AnkiDroid not available or permission not granted", Toast.LENGTH_LONG).show();
+            return;
+        }
+        final List<Anki.Deck> decks = Anki.decks(this);
+        if (decks.isEmpty()) {
+            Toast.makeText(this, "No Anki decks found", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final Anki.Config cfg = KnownWords.loadConfig(this);
+        final String[] names = new String[decks.size()];
+        final boolean[] checked = new boolean[decks.size()];
+        HashSet<Long> selected = new HashSet<Long>(cfg.deckIds);
+        for (int i = 0; i < decks.size(); i++) {
+            names[i] = decks.get(i).name;
+            checked[i] = selected.contains(decks.get(i).id);
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Anki decks for coverage")
+                .setMultiChoiceItems(names, checked, new DialogInterface.OnMultiChoiceClickListener() {
+                    @Override public void onClick(DialogInterface d, int which, boolean isChecked) { checked[which] = isChecked; }
+                })
+                .setPositiveButton("Next", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        cfg.deckIds.clear(); cfg.deckNames.clear();
+                        for (int i = 0; i < decks.size(); i++) {
+                            if (checked[i]) { cfg.deckIds.add(decks.get(i).id); cfg.deckNames.add(decks.get(i).name); }
+                        }
+                        KnownWords.saveConfig(MainActivity.this, cfg);
+                        configureAnkiFields(cfg);
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void configureAnkiFields(final Anki.Config cfg) {
+        final List<Anki.Field> fields = Anki.fields(this);
+        if (fields.isEmpty()) {
+            Toast.makeText(this, "No Anki note fields found", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final String[] names = new String[fields.size()];
+        final boolean[] wordChecked = new boolean[fields.size()];
+        final boolean[] readChecked = new boolean[fields.size()];
+        for (int i = 0; i < fields.size(); i++) {
+            Anki.Field f = fields.get(i);
+            names[i] = f.label();
+            wordChecked[i] = containsOrd(cfg.wordFields.get(f.modelId), f.ordinal);
+            readChecked[i] = containsOrd(cfg.readingFields.get(f.modelId), f.ordinal);
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Word fields")
+                .setMultiChoiceItems(names, wordChecked, new DialogInterface.OnMultiChoiceClickListener() {
+                    @Override public void onClick(DialogInterface d, int which, boolean isChecked) { wordChecked[which] = isChecked; }
+                })
+                .setPositiveButton("Next", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        applyFieldSelection(cfg.wordFields, fields, wordChecked);
+                        new AlertDialog.Builder(MainActivity.this)
+                                .setTitle("Reading fields (optional)")
+                                .setMultiChoiceItems(names, readChecked, new DialogInterface.OnMultiChoiceClickListener() {
+                                    @Override public void onClick(DialogInterface dd, int w, boolean isChecked) { readChecked[w] = isChecked; }
+                                })
+                                .setPositiveButton("Save", new DialogInterface.OnClickListener() {
+                                    @Override public void onClick(DialogInterface dd, int w) {
+                                        applyFieldSelection(cfg.readingFields, fields, readChecked);
+                                        cfg.useFirstFieldWhenUnset = cfg.wordFields.isEmpty();
+                                        KnownWords.saveConfig(MainActivity.this, cfg);
+                                        Toast.makeText(MainActivity.this, "Anki config saved", Toast.LENGTH_SHORT).show();
+                                    }
+                                })
+                                .setNegativeButton("Cancel", null)
+                                .show();
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private static boolean containsOrd(int[] arr, int ord) {
+        if (arr == null) return false;
+        for (int v : arr) if (v == ord) return true;
+        return false;
+    }
+
+    private static void applyFieldSelection(java.util.Map<Long, int[]> out, List<Anki.Field> fields, boolean[] checked) {
+        out.clear();
+        java.util.HashMap<Long, java.util.ArrayList<Integer>> tmp = new java.util.HashMap<Long, java.util.ArrayList<Integer>>();
+        for (int i = 0; i < fields.size(); i++) {
+            if (!checked[i]) continue;
+            Anki.Field f = fields.get(i);
+            java.util.ArrayList<Integer> l = tmp.get(f.modelId);
+            if (l == null) { l = new java.util.ArrayList<Integer>(); tmp.put(f.modelId, l); }
+            l.add(f.ordinal);
+        }
+        for (java.util.Map.Entry<Long, java.util.ArrayList<Integer>> e : tmp.entrySet()) {
+            int[] arr = new int[e.getValue().size()];
+            for (int i = 0; i < arr.length; i++) arr[i] = e.getValue().get(i);
+            out.put(e.getKey(), arr);
+        }
+    }
+
+    private void syncAnki() {
+        if (checkSelfPermission(Anki.PERMISSION) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Anki.PERMISSION}, REQ_ANKI_PERMISSION);
+            return;
+        }
+        final Anki.Config cfg = KnownWords.loadConfig(this);
+        if (cfg.deckIds.isEmpty()) {
+            Toast.makeText(this, "Configure Anki decks first", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final ProgressDialog progress = ProgressDialog.show(this, "Syncing Anki",
+                "Reading selected Anki decks…", true, false);
+        new Thread(new Runnable() {
+            @Override public void run() {
+                final Throwable[] failure = new Throwable[1];
+                final int[] count = {0};
+                final String[] report = {""};
+                try {
+                    java.util.Map<String, Integer> known = Anki.loadKnownWords(MainActivity.this, cfg);
+                    count[0] = known.size();
+                    if (known.isEmpty()) {
+                        // Never wipe an existing known-word set because a sync
+                        // silently returned nothing (provider/field mismatch).
+                        failure[0] = new IllegalStateException(
+                                "no words found - check the deck and field selection");
+                    } else {
+                        KnownWords.replaceAnki(MainActivity.this, known);
+                        Library.invalidateCoverage(MainActivity.this);
+                    }
+                } catch (Throwable e) {
+                    failure[0] = e;
+                }
+                if (failure[0] != null) {
+                    try {
+                        report[0] = Anki.diagnose(MainActivity.this, cfg) + "\nlast: " + Anki.lastDiag;
+                    } catch (Throwable e) {
+                        report[0] = "diagnose failed: " + e;
+                    }
+                }
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        progress.dismiss();
+                        refresh();
+                        if (failure[0] != null) {
+                            android.widget.TextView tv = new android.widget.TextView(MainActivity.this);
+                            tv.setTextSize(11);
+                            tv.setPadding(24, 16, 24, 16);
+                            tv.setText(failure[0].getMessage() + "\n\n" + report[0]);
+                            android.widget.ScrollView sv = new android.widget.ScrollView(MainActivity.this);
+                            sv.addView(tv);
+                            new AlertDialog.Builder(MainActivity.this)
+                                    .setTitle("Anki sync failed")
+                                    .setView(sv)
+                                    .setPositiveButton("OK", null)
+                                    .show();
+                        } else {
+                            Toast.makeText(MainActivity.this, "Synced " + Ui.num(count[0]) + " Anki words", Toast.LENGTH_LONG).show();
                         }
                     }
                 });
@@ -817,6 +1103,7 @@ public class MainActivity extends Activity {
                 final Throwable[] failure = new Throwable[1];
                 try {
                     Library.rebuild(MainActivity.this);
+                    KnownWords.invalidate();
                 } catch (Throwable e) {
                     failure[0] = e;
                 }

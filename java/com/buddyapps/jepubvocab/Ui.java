@@ -163,10 +163,21 @@ final class Ui {
         else v.setBackgroundResource(android.R.drawable.list_selector_background);
     }
 
+    static String coverageSummary(Library.Coverage cov) {
+        if (cov == null || cov.totalUni <= 0) return "";
+        return "Known " + dec(cov.totalOccPct()) + "% occ (" + dec(cov.matureOccPct()) + "% mature, "
+                + dec(cov.youngOccPct()) + "% young) · "
+                + dec(cov.totalUniPct()) + "% words · "
+                + dec(cov.readablePct()) + "% readable · "
+                + cov.i1Sent + " i+1";
+    }
+
     /** Builds one library item for card, list or grid display. */
     static View bookView(Context c, Library.BookInfo book, String subtitle, int mode) {
         String sub = book.summary();
         if (subtitle != null && !subtitle.isEmpty()) sub = subtitle + "  ·  " + sub;
+        Library.Coverage cov = book.coverage;
+        String covText = coverageSummary(cov);
 
         if (mode == MODE_GRID) {
             LinearLayout box = new LinearLayout(c);
@@ -185,6 +196,11 @@ final class Ui {
             TextView stats = label(c, sub, 10, secondary(c), false);
             stats.setMaxLines(3);
             box.addView(stats);
+            if (!covText.isEmpty()) {
+                TextView cv = label(c, covText, 10, green(c), false);
+                cv.setMaxLines(3);
+                box.addView(cv);
+            }
             return box;
         }
 
@@ -205,6 +221,11 @@ final class Ui {
         TextView stats = label(c, sub, 11, secondary(c), false);
         stats.setMaxLines(4);
         texts.addView(stats);
+        if (!covText.isEmpty()) {
+            TextView cv = label(c, covText, 11, green(c), false);
+            cv.setMaxLines(3);
+            texts.addView(cv);
+        }
         row.addView(texts, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         return row;
@@ -236,25 +257,31 @@ final class Ui {
     }
 
     static void wordDialog(final Activity a, final String word, String snippet) {
+        wordDialog(a, word, snippet, null);
+    }
+
+    static void wordDialog(final Activity a, final String word, String snippet, final Runnable onChange) {
         if (!JMDict.isLoaded()) {
-            // A cold dictionary read can take seconds with the full Jiten trie.
             final String text = snippet;
             new Thread(new Runnable() {
                 @Override public void run() {
                     JMDict.load(a.getApplicationContext());
                     a.runOnUiThread(new Runnable() {
-                        @Override public void run() { wordDialogReady(a, word, text); }
+                        @Override public void run() { wordDialogReady(a, word, text, onChange); }
                     });
                 }
             }).start();
             return;
         }
-        wordDialogReady(a, word, snippet);
+        wordDialogReady(a, word, snippet, onChange);
     }
 
-    private static void wordDialogReady(final Activity a, final String word, String snippet) {
+    private static void wordDialogReady(final Activity a, final String word, String snippet, final Runnable onChange) {
         StringBuilder message = new StringBuilder();
         if (snippet != null && !snippet.isEmpty()) message.append(snippet).append("\n\n");
+        int state = KnownWords.state(a, word);
+        if (state == KnownWords.MATURE) message.append("State: mature\n\n");
+        else if (state == KnownWords.YOUNG) message.append("State: young\n\n");
         List<JMDict.Hit> hits = JMDict.lookup(word);
         if (hits.isEmpty()) {
             if (message.length() == 0) message.append("Saved from your books.");
@@ -278,10 +305,42 @@ final class Ui {
             }
             message.append("\nDefinitions: JMdict (EDRDG)\n");
         }
+        final String[] states = {"Unknown", "Young", "Mature"};
+        int checked = state == KnownWords.MATURE ? 2 : state == KnownWords.YOUNG ? 1 : 0;
+        final android.widget.RadioGroup group = new android.widget.RadioGroup(a);
+        group.setOrientation(android.widget.LinearLayout.VERTICAL);
+        for (int i = 0; i < states.length; i++) {
+            android.widget.RadioButton rb = new android.widget.RadioButton(a);
+            rb.setId(i + 100);
+            rb.setText(states[i]);
+            rb.setTextColor(primary(a));
+            group.addView(rb);
+        }
+        group.check(checked + 100);
+        TextView info = label(a, message.toString(), 14, primary(a), false);
+        info.setPadding(dp(a, 20), dp(a, 8), dp(a, 20), 0);
+        LinearLayout box = new LinearLayout(a);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.addView(info);
+        group.setPadding(dp(a, 12), dp(a, 8), dp(a, 12), 0);
+        box.addView(group);
+        android.widget.ScrollView scroller = new android.widget.ScrollView(a);
+        scroller.addView(box);
         new AlertDialog.Builder(a)
                 .setTitle(word)
-                .setMessage(message.toString())
-                .setPositiveButton("Look up on Jisho", new DialogInterface.OnClickListener() {
+                .setView(scroller)
+                .setPositiveButton("Save state", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        int sel = group.getCheckedRadioButtonId() - 100;
+                        if (sel < 0) sel = 0;
+                        int newState = sel == 2 ? KnownWords.MATURE : sel == 1 ? KnownWords.YOUNG : KnownWords.UNKNOWN;
+                        KnownWords.setManual(a, word, newState);
+                        Library.invalidateCoverage(a);
+                        if (onChange != null) onChange.run();
+                        Toast.makeText(a, "Saved: " + states[sel], Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNeutralButton("Jisho", new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface d, int which) {
                         try {
                             a.startActivity(new Intent(Intent.ACTION_VIEW,
@@ -289,14 +348,6 @@ final class Ui {
                         } catch (Exception e) {
                             Toast.makeText(a, "No browser available", Toast.LENGTH_SHORT).show();
                         }
-                    }
-                })
-                .setNeutralButton("Copy", new DialogInterface.OnClickListener() {
-                    @Override public void onClick(DialogInterface d, int which) {
-                        ClipboardManager cm = (ClipboardManager)
-                                a.getSystemService(Context.CLIPBOARD_SERVICE);
-                        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("word", word));
-                        Toast.makeText(a, "Copied: " + word, Toast.LENGTH_SHORT).show();
                     }
                 })
                 .setNegativeButton("Close", null)
