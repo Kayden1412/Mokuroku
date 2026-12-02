@@ -44,6 +44,18 @@ final class Tokenizer {
 
     // Fallback for words without a Jiten rank (full list peaks around 412k).
     private static final int DEFAULT_RANK = 413000;
+    // Extra cost for entries the frequency list does not cover at all. Without
+    // it the full JMdict lets obscure homographs (はたもと "旗本", ひとりが
+    // "garden tiger moth") beat the correct particle + common-word split.
+    private static final double UNRANKED_PENALTY = 6.0;
+    // A dictionary word that is really a phrase (本の "mere" inside 2本の,
+    // 間の間 inside 1週間の間, ものを inside 大きなものを持っていた) or a
+    // multi-word JMdict expression (のあまり, 間ずっと, 手を伸ばす) should
+    // lose to its split into ordinary words + particles, while still serving
+    // as a fallback when no split exists.
+    private static final double PHRASE_PENALTY = 18.0;
+    private static final int PHRASE_RANK = 15000;
+    private static final double EXPR_PENALTY = 18.0;
     private static final int MAX_WORD_LEN = 16;
     private static final int MAX_KANJI_FALLBACK = 8;
     private static final int MAX_INFLECT_CACHE = 32768;
@@ -234,9 +246,36 @@ final class Tokenizer {
         return isKanji(c) || isHira(c) || isKata(c);
     }
 
+    static boolean isDigitChar(char c) {
+        return (c >= '0' && c <= '9') || (c >= '\uFF10' && c <= '\uFF19');
+    }
+
+    private static char toTrieChar(char c) {
+        return (c >= '0' && c <= '9') ? (char) (c - '0' + '\uFF10') : c;
+    }
+
+    private static boolean isAllDigits(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            if (!isDigitChar(s.charAt(i))) return false;
+        }
+        return true;
+    }
+
+    private static boolean isParticleChar(char c) {
+        return c == 'は' || c == 'が' || c == 'を' || c == 'に' || c == 'で'
+                || c == 'と' || c == 'も' || c == 'へ' || c == 'や' || c == 'か'
+                || c == 'の';
+    }
+
+    private static String normalizeDigits(String text, int from, int to) {
+        StringBuilder sb = new StringBuilder(to - from);
+        for (int k = from; k < to; k++) sb.append(toTrieChar(text.charAt(k)));
+        return sb.toString();
+    }
+
     static boolean isKeepableWord(String word) {
         if (word == null || word.isEmpty()) return false;
-        if (STOP.contains(word) || JMNedict.isName(word)) return false;
+        if (isAllDigits(word) || STOP.contains(word) || JMNedict.isName(word)) return false;
         if (word.length() >= 2) return true;
         char c = word.charAt(0);
         return isKanjiStart(c) && JMDict.isContentWord(word);
@@ -316,13 +355,25 @@ final class Tokenizer {
         int len = text.length();
         int i = 0;
         while (i < len) {
-            if (!isJapanese(text.charAt(i))) {
+            char c = text.charAt(i);
+            if (!isJapanese(c) && !isDigitChar(c)) {
                 i++;
                 continue;
             }
+            boolean hasJp = isJapanese(c);
             int j = i + 1;
-            while (j < len && isJapanese(text.charAt(j))) j++;
-            segmentSpan(t, text, i, j, hints, consumer);
+            while (j < len) {
+                char cj = text.charAt(j);
+                if (isJapanese(cj)) {
+                    hasJp = true;
+                    j++;
+                } else if (isDigitChar(cj)) {
+                    j++;
+                } else {
+                    break;
+                }
+            }
+            if (hasJp) segmentSpan(t, text, i, j, hints, consumer);
             i = j;
         }
     }
@@ -369,23 +420,44 @@ final class Tokenizer {
 
                 // 1. Direct dictionary edges via the LOUDS trie.
                 int maxStemRel = -1;
-                int node = t.root(ch0);
+                boolean phraseLike = false;
+                boolean hasAsciiDigit = (ch0 >= '0' && ch0 <= '9');
+                int node = t.root(toTrieChar(ch0));
                 for (int j = i + 1; node >= 0; ) {
                     byte f = t.flags(node);
                     if ((f & FLAG_STEM) != 0) maxStemRel = j;
                     if ((f & FLAG_WORD) != 0) {
                         byte edgeClass = t.pos(node);
                         int r = t.rank(node);
-                        if (r <= 0) r = DEFAULT_RANK;
+                        boolean unranked = r <= 0;
+                        if (unranked) r = DEFAULT_RANK;
+                        char lastChar = text.charAt(start + j - 1);
+                        boolean badPhrase = phraseLike && (edgeClass == POS_PARTICLE
+                                || edgeClass == POS_CONJ
+                                || isParticleChar(lastChar)
+                                || r > PHRASE_RANK);
+                        double penalty = (edgeClass == POS_EXPR && r > PHRASE_RANK)
+                                ? EXPR_PENALTY
+                                : (badPhrase ? PHRASE_PENALTY : 0.0);
                         double c = baseCost + BASE_WORD_COST + Math.log(r + 2.0)
+                                + (unranked ? UNRANKED_PENALTY : 0.0)
+                                + penalty
                                 + transition(prevClass, edgeClass);
                         if (hintLen[i] == j - i) c -= HINT_DIRECT_BONUS;
+                        String lemma = hasAsciiDigit
+                                ? normalizeDigits(text, absI, start + j)
+                                : null;
                         relax(dp, cls, prevPos, prevSlot, lemmaTok, j, c, i, slot,
-                                edgeClass, null);
+                                edgeClass, lemma);
                     }
                     if (j >= maxEnd) break;
                     char nextChar = text.charAt(start + j);
-                    node = t.child(node, nextChar);
+                    if (nextChar >= '0' && nextChar <= '9') hasAsciiDigit = true;
+                    if (!phraseLike && isParticleChar(nextChar) && (f & FLAG_WORD) != 0
+                            && (j - i >= 2 || isKanjiStart(ch0))) {
+                        phraseLike = true;
+                    }
+                    node = t.child(node, toTrieChar(nextChar));
                     j++;
                 }
 
@@ -402,7 +474,8 @@ final class Tokenizer {
                         if (hit != null) {
                             byte edgeClass = JMDict.posClassOf(hit.lemma);
                             double c = baseCost + BASE_WORD_COST + Math.log(hit.rank + 2.0)
-                                    + 1.5 + 1.0 * hit.steps
+                                    + (hit.rank >= DEFAULT_RANK ? UNRANKED_PENALTY : 0.0)
+                                    + 2.5 + 1.0 * hit.steps
                                     + transition(prevClass, edgeClass);
                             if (hintLen[i] > 0 && hintRead[i] != null
                                     && j - i >= hintLen[i]
@@ -434,6 +507,7 @@ final class Tokenizer {
                             if (hit == null) continue;
                             byte edgeClass = JMDict.posClassOf(hit.lemma);
                             double c = baseCost + BASE_WORD_COST + Math.log(hit.rank + 2.0)
+                                    + (hit.rank >= DEFAULT_RANK ? UNRANKED_PENALTY : 0.0)
                                     + CONTRACTION_COST + 1.0 * hit.steps
                                     + transition(prevClass, edgeClass);
                             if (hintLen[i] > 0 && hintRead[i] != null
@@ -469,6 +543,7 @@ final class Tokenizer {
                         r = hit.rank;
                     }
                     double c = baseCost + BASE_WORD_COST + Math.log(r + 2.0)
+                            + (r >= DEFAULT_RANK ? UNRANKED_PENALTY : 0.0)
                             + ELONGATION_COST + transition(prevClass, edgeClass);
                     if (hintLen[i] == j - i) c -= HINT_DIRECT_BONUS;
                     relax(dp, cls, prevPos, prevSlot, lemmaTok, j, c, i, slot,
@@ -476,7 +551,14 @@ final class Tokenizer {
                 }
 
                 // 5. Unknown / OOV fallback edges.
-                if (isKanjiStart(ch0)) {
+                if (isDigitChar(ch0)) {
+                    int dEnd = i + 1;
+                    while (dEnd < maxEnd && isDigitChar(text.charAt(start + dEnd))) dEnd++;
+                    double cd = baseCost + BASE_WORD_COST + Math.log(100.0)
+                            + transition(prevClass, POS_NUM);
+                    relax(dp, cls, prevPos, prevSlot, lemmaTok, dEnd, cd, i, slot,
+                            POS_NUM, null);
+                } else if (isKanjiStart(ch0)) {
                     double c1 = baseCost + UNK_KANJI_BASE
                             + transition(prevClass, POS_NOUN);
                     relax(dp, cls, prevPos, prevSlot, lemmaTok, i + 1, c1, i, slot,

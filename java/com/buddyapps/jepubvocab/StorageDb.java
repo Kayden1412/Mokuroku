@@ -35,7 +35,7 @@ final class StorageDb extends SQLiteOpenHelper {
     private static final String PROFILES = "profiles";
     private static final String DB_NAME = "mokuroku.db";
     // Bump together with Library.CACHE_VERSION when the stored format changes.
-    private static final int DB_VERSION = 19;
+    private static final int DB_VERSION = 20;
     private static final int CHUNK_BYTES = 256 * 1024;
     private static final String KNOWN_OVERRIDES = "known_overrides";
     private static final String ANKI_KNOWN = "anki_known";
@@ -133,12 +133,10 @@ final class StorageDb extends SQLiteOpenHelper {
             // remains content-word based.
             db.execSQL("DELETE FROM " + COVERAGE);
         }
-        if (oldVersion < 19) {
-            // The dictionary now holds the full JMdict (219k entries instead of
-            // 21k), so stored word lists were tokenized against a much smaller
-            // vocabulary. Homographs also resolve to their most common entry
-            // now (僕 is a pronoun, not "servant"), which changes POS and
-            // segmentation. Retokenize every book and drop the stale coverage.
+        if (oldVersion < 20) {
+            // Fixed particle/kana homograph priority, removed phrase-like
+            // JitenRank entries (木の, となりの), fixed JMnedict name filtering,
+            // and improved phrase/number tokenization. Retokenize once.
             retokenizeAll(db);
             db.execSQL("DELETE FROM " + COVERAGE);
         }

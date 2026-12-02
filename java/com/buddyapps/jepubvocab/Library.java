@@ -47,7 +47,7 @@ public final class Library {
     private static final int MAX_GRAMS = 180;
     // Bump when parsing changes so stored books are rebuilt once. StorageDb
     // uses this as its schema version, so old rows are dropped automatically.
-    static final int CACHE_VERSION = 8;
+    static final int CACHE_VERSION = 9;
     // Stored similarity shortlists are scored by matchScore(); bump when that
     // formula changes so existing libraries are re-ranked once after an update.
     private static final int PROFILE_VERSION = 4;

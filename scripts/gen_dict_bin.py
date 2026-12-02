@@ -75,6 +75,56 @@ IRREGULAR_STEMS = ("来", "き", "こ", "く", "し", "さ", "せ", "す", "よ"
 FLAG_WORD = 1
 FLAG_STEM = 2
 
+# JitenRank lists whole phrases ("本の", "となりの") and inflected forms next to
+# ordinary words. They are useful as ranks but must not become tokenizer word
+# edges. Person names are the exception: the tokenizer needs them as one token
+# so a name is not split into two common kanji words. The JMnedict bloom filter
+# already in assets/ tells the two apart without shipping the name list.
+PARTICLE_CHARS = set("はがをにでともへやかの")
+_NAME_BLOOM = None
+_NAME_BITS = 0
+_NAME_HASHES = 0
+
+
+def load_name_bloom() -> None:
+    global _NAME_BLOOM, _NAME_BITS, _NAME_HASHES
+    path = os.path.join(ROOT, "assets", "jmnedict.bloom")
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return
+    if data[:4] != b"MNBL" or len(data) < 12:
+        return
+    _NAME_BITS, _NAME_HASHES = struct.unpack(">II", data[4:12])
+    _NAME_BLOOM = data[12:]
+
+
+def _h1(s: str) -> int:
+    h = 0
+    for ch in s:
+        h = (31 * h + ord(ch)) & 0xFFFFFFFF
+    return h
+
+
+def _h2(s: str) -> int:
+    h = 0
+    for ch in s:
+        h = (131 * h + ord(ch)) & 0xFFFFFFFF
+    return h | 1
+
+
+def is_person_name(form: str) -> bool:
+    if _NAME_BLOOM is None or len(form) < 2 or len(form) > 20:
+        return False
+    a = _h1(form)
+    b = _h2(form)
+    for i in range(_NAME_HASHES):
+        bit = (a + i * b) & (_NAME_BITS - 1)
+        if not (_NAME_BLOOM[bit >> 3] & (1 << (bit & 7))):
+            return False
+    return True
+
 # Coarse POS classes used by Tokenizer's transition model. Must match the
 # constants in Tokenizer.java.
 POS_UNKNOWN = 0
@@ -141,8 +191,18 @@ def has_content_pos(pos_list: list[str]) -> bool:
     return False
 
 
+def is_kanji_unit(u: int) -> bool:
+    return (0x4E00 <= u <= 0x9FFF) or (0x3400 <= u <= 0x4DBF) or (0xF900 <= u <= 0xFAFF)
+
+
+def has_kanji(s: str) -> bool:
+    return any(is_kanji_unit(ord(c)) for c in s)
+
+
 def pos_class(pos_list: list[str]) -> int:
     """One coarse POS class per form, used for transition scoring."""
+    if pos_list and pos_list[0].startswith("expressions"):
+        return POS_EXPR
     cls = POS_UNKNOWN
     for p in pos_list:
         if p.startswith("particle"):
@@ -240,11 +300,56 @@ class Trie:
                 self.rank[node] = word_rank
         if is_stem:
             self.flags[node] |= FLAG_STEM
-        if word_pos and self.pos[node] == 0:
+        if is_word and word_pos and self.pos[node] == 0:
             self.pos[node] = word_pos
         if eid >= 0 and self.entry_id[node] < 0:
             self.entry_id[node] = eid
         return node
+
+    def find(self, word) -> int:
+        """Look up an existing node without creating anything (-1 when absent)."""
+        units = utf16_units(word) if isinstance(word, str) else word
+        if not units:
+            return -1
+        node = self.root[units[0]]
+        if node < 0:
+            return -1
+        for i in range(1, len(units)):
+            c = units[i]
+            child = self.first[node]
+            while child >= 0 and self.ch[child] != c:
+                child = self.nxt[child]
+            if child < 0:
+                return -1
+            node = child
+        return node
+
+    def set_rank(self, word, word_rank: int) -> bool:
+        """Attach a frequency rank to an existing JMdict word node."""
+        node = self.find(word)
+        if node < 0 or (self.flags[node] & FLAG_WORD) == 0:
+            return False
+        if self.rank[node] == 0 or word_rank < self.rank[node]:
+            self.rank[node] = word_rank
+        return True
+
+    def has_phrase_prefix(self, word) -> bool:
+        """True when a particle follows a complete word inside `word`.
+
+        "木の" (木 + の), "ひとりが" (ひとり + が) and "あいさつはぬきで"
+        are phrases, not lexical units.
+        """
+        units = utf16_units(word) if isinstance(word, str) else word
+        for i in range(1, len(units)):
+            if chr(units[i]) in PARTICLE_CHARS:
+                if i + 1 < len(units) and chr(units[i + 1]) in PARTICLE_CHARS:
+                    continue
+                if i == 1 and not is_kanji_unit(units[0]) and i < len(units) - 1:
+                    continue
+                node = self.find(units[:i])
+                if node >= 0 and (self.flags[node] & FLAG_WORD):
+                    return True
+        return False
 
 
 class BitWriter:
@@ -411,6 +516,19 @@ def main() -> int:
     # --- Load JMDict ---
     form_node_ids: list[int] = []
     form_entry_ids: list[int] = []
+    deferred_kana: list[tuple[str, int, int, int]] = []
+    primary_kana_pos = {POS_PARTICLE, POS_AUX, POS_CONJ, POS_PRONOUN, POS_INTERJ}
+
+    def add_jmdict_form(form: str, eid: int, cond: int, pcls: int) -> None:
+        if form in seen_forms:
+            return
+        seen_forms.add(form)
+        nid = trie.insert(form, 0, True, False, eid, pcls)
+        form_node_ids.append(nid)
+        form_entry_ids.append(eid)
+        if cond != 0:
+            stem = form[:-1] if len(form) >= 2 else form
+            trie.insert(stem, 0, False, True, -1, pcls)
 
     with open(jmdict_path, encoding="utf-8") as f:
         for line in f:
@@ -425,6 +543,7 @@ def main() -> int:
             pos_str = fields[2]
             pos_list = pos_str.split(",") if pos_str else []
             glosses_str = fields[3]
+            kana_primary = (len(fields) >= 5 and fields[4] == "1") or not any(has_kanji(fm) for fm in forms)
 
             eid = len(entry_conds)
             cond = pos_conditions(pos_list)
@@ -437,17 +556,18 @@ def main() -> int:
             entry_offsets.append(len(entries_blob))
 
             for form in forms:
-                if form in seen_forms:
-                    continue
-                seen_forms.add(form)
-                nid = trie.insert(form, 0, True, False, eid, pcls)
-                form_node_ids.append(nid)
-                form_entry_ids.append(eid)
-                if cond != 0:
-                    stem = form[:-1] if len(form) >= 2 else form
-                    trie.insert(stem, 0, False, True, -1, pcls)
+                if has_kanji(form) or kana_primary or pcls in primary_kana_pos:
+                    add_jmdict_form(form, eid, cond, pcls)
+                else:
+                    deferred_kana.append((form, eid, cond, pcls))
+
+    # Secondary kana readings of kanji-written words (e.g. 野->の, 羽->は, 琴->こと)
+    # only register if no kana-primary word or particle already claimed the form.
+    for form, eid, cond, pcls in deferred_kana:
+        add_jmdict_form(form, eid, cond, pcls)
 
     # --- Load JitenRank ---
+    load_name_bloom()
     with open(jiten_path, encoding="utf-8") as f:
         for line in f:
             tab = line.find("\t")
@@ -455,7 +575,11 @@ def main() -> int:
                 continue
             w = line[:tab]
             r = int(line[tab + 1:].strip())
-            trie.insert(w, r, True, False)
+            if trie.set_rank(w, r):
+                continue
+            # Names are the only JitenRank-only forms worth keeping as words.
+            if is_person_name(w) and not trie.has_phrase_prefix(w):
+                trie.insert(w, r, True, False)
 
     # --- Irregular stems ---
     for s in IRREGULAR_STEMS:

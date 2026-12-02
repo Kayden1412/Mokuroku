@@ -16,7 +16,7 @@ SRC = ROOT / "JMdict_e.gz"
 OUT = ROOT / "data" / "jmdict.txt"
 
 
-def priority_score(pri: set[str]) -> int:
+def priority_score(pri: set[str], pos: list[str], readings: list[str], is_uk: bool) -> int:
     """Rough commonness of an entry, used to order homographs."""
     score = 0
     if "ichi1" in pri:
@@ -24,7 +24,16 @@ def priority_score(pri: set[str]) -> int:
     if "news1" in pri:
         score = max(score, 900)
     if "spec1" in pri:
-        score = max(score, 800)
+        # 1-kana grammar particles/auxiliaries (は, が, の, で, に, て, だ...)
+        # use spec1 rather than ichi1; rank them above kanji nouns like 野/羽/出.
+        is_grammar = any(
+            p.startswith("particle") or p.startswith("auxiliary") or p == "copula"
+            for p in pos
+        )
+        if is_grammar and any(len(r) == 1 for r in readings):
+            score = max(score, 1100)
+        else:
+            score = max(score, 800)
     if "gai1" in pri:
         score = max(score, 700)
     for p in pri:
@@ -38,6 +47,10 @@ def priority_score(pri: set[str]) -> int:
         score = max(score, 300)
     if "gai2" in pri:
         score = max(score, 200)
+    # Within the same priority tier, prefer entries usually written in kana
+    # (事/こと over 琴/こと, 物/もの over 者/もの).
+    if is_uk and score > 0:
+        score += 50
     return score
 
 
@@ -53,10 +66,14 @@ with gzip.open(SRC, "rb") as src:
             pri |= {p.text for p in el.iter("re_pri") if p.text}
             pos = []
             glosses = []
+            is_uk = False
             for sense in el.findall("./sense"):
                 for p in sense.findall("./pos"):
                     if p.text and p.text not in pos:
                         pos.append(p.text)
+                for m in sense.findall("./misc"):
+                    if m.text == "word usually written using kana alone":
+                        is_uk = True
                 for g in sense.findall("./gloss"):
                     text = " ".join("".join(g.itertext()).split())
                     if text and text not in glosses:
@@ -65,11 +82,13 @@ with gzip.open(SRC, "rb") as src:
                         break
                 if len(glosses) >= 3:
                     break
-            entries.append((priority_score(pri), [
+            kana_primary = "1" if (is_uk or not forms) else "0"
+            entries.append((priority_score(pri, pos, readings, is_uk), [
                 ",".join(forms + readings),
                 readings[0],
                 ",".join(pos),
                 "\x1f".join(glosses),
+                kana_primary,
             ]))
         el.clear()
 

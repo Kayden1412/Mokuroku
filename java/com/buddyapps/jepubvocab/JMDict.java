@@ -85,7 +85,8 @@ final class JMDict {
 
     static boolean contains(String form) {
         if (dict == null || form == null) return false;
-        return dict.isWord(dict.lookup(form));
+        int node = dict.lookup(form);
+        return node >= 0 && dict.entryFor(node) >= 0;
     }
 
     static boolean isContentWord(String form) {
