@@ -237,69 +237,68 @@ final class StorageDb extends SQLiteOpenHelper {
      * are rebuilt from the page text when one book is opened. Tokens are also
      * canonicalised so repeated words are written once per book.
      */
+    private static final int BOOK_MAGIC = 0x4D4B4231; // "MKB1"
+    private static final int META_MAGIC = 0x4D4B4D31; // "MKM1"
+
+    private static void writeStr(java.io.DataOutputStream out, String s) throws IOException {
+        out.writeUTF(s == null ? "" : s);
+    }
+
     private static byte[] serialize(Library.BookInfo book) {
-        ArrayList<Library.VocabEntry> bookVocab = book.vocab;
-        HashMap<String, Integer> bookVocabMap = book.vocabMap;
-        HashMap<String, String> bookSnippets = book.snippets;
-        HashMap<String, Integer> bookGrams = book.grams;
-        book.vocab = new ArrayList<Library.VocabEntry>();
-        book.vocabMap = new HashMap<String, Integer>();
-        book.snippets = new HashMap<String, String>();
-        book.grams = new HashMap<String, Integer>();
-
-        ArrayList<ArrayList<Library.VocabEntry>> pageLists =
-                new ArrayList<ArrayList<Library.VocabEntry>>();
-        ArrayList<HashMap<String, String>> pageSnippets =
-                new ArrayList<HashMap<String, String>>();
-        ArrayList<String> firstWords = new ArrayList<String>();
-        ArrayList<String> firstSnippets = new ArrayList<String>();
+        if (book == null) return null;
         try {
-            Map<String, String> pool = new HashMap<String, String>();
-            book.title = canonical(book.title, pool);
-            book.author = canonical(book.author, pool);
-            book.fileName = canonical(book.fileName, pool);
-            for (Library.PageInfo page : book.pages) {
-                page.text = canonical(page.text, pool);
-                page.vocab = canonicalKeys(page.vocab, pool);
-                page.grams = canonicalKeys(page.grams, pool);
-
-                pageLists.add(page.vocabList);
-                pageSnippets.add(page.snippets);
-                firstWords.add(page.firstSnippetWord);
-                firstSnippets.add(page.firstSnippet);
-
-                HashMap<String, String> keysOnly = new HashMap<String, String>();
-                for (String word : page.snippets.keySet()) {
-                    keysOnly.put(canonical(word, pool), "");
-                }
-                page.snippets = keysOnly;
-                page.vocabList = new ArrayList<Library.VocabEntry>();
-                page.firstSnippetWord = "";
-                page.firstSnippet = "";
-            }
-
-            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-            ObjectOutputStream out = new ObjectOutputStream(bytes);
+            ByteArrayOutputStream raw = new ByteArrayOutputStream(8192);
+            raw.write((BOOK_MAGIC >>> 24) & 0xFF);
+            raw.write((BOOK_MAGIC >>> 16) & 0xFF);
+            raw.write((BOOK_MAGIC >>> 8) & 0xFF);
+            raw.write(BOOK_MAGIC & 0xFF);
+            java.util.zip.DeflaterOutputStream def = new java.util.zip.DeflaterOutputStream(raw);
+            java.io.DataOutputStream out = new java.io.DataOutputStream(def);
             try {
-                out.writeObject(book);
+                writeStr(out, book.title);
+                writeStr(out, book.author);
+                writeStr(out, book.fileName);
+                out.writeInt(book.index);
+                out.writeLong(book.addedAt);
+                out.writeLong(book.charCount);
+                out.writeDouble(book.dialoguePercent);
+                out.writeDouble(book.avgSentenceLength);
+                if (book.cover == null) {
+                    out.writeInt(-1);
+                } else {
+                    out.writeInt(book.cover.length);
+                    out.write(book.cover);
+                }
+                out.writeInt(book.pageCount);
+                out.writeInt(book.vocabCount);
+                if (book.ruby == null) {
+                    out.writeInt(-1);
+                } else {
+                    out.writeInt(book.ruby.size());
+                    for (Map.Entry<String, String> e : book.ruby.entrySet()) {
+                        writeStr(out, e.getKey());
+                        writeStr(out, e.getValue());
+                    }
+                }
+                out.writeInt(book.pages.size());
+                for (Library.PageInfo page : book.pages) {
+                    out.writeInt(page.number);
+                    writeStr(out, page.text);
+                    writeCountMap(out, page.vocab);
+                    out.writeInt(page.snippets == null ? 0 : page.snippets.size());
+                    if (page.snippets != null) {
+                        for (String w : page.snippets.keySet()) writeStr(out, w);
+                    }
+                    writeCountMap(out, page.grams);
+                }
+                out.flush();
+                def.finish();
             } finally {
                 out.close();
             }
-            return bytes.toByteArray();
+            return raw.toByteArray();
         } catch (Throwable e) {
             return null;
-        } finally {
-            book.vocab = bookVocab;
-            book.vocabMap = bookVocabMap;
-            book.snippets = bookSnippets;
-            book.grams = bookGrams;
-            for (int i = 0; i < book.pages.size(); i++) {
-                Library.PageInfo page = book.pages.get(i);
-                if (i < pageLists.size()) page.vocabList = pageLists.get(i);
-                if (i < pageSnippets.size()) page.snippets = pageSnippets.get(i);
-                if (i < firstWords.size()) page.firstSnippetWord = firstWords.get(i);
-                if (i < firstSnippets.size()) page.firstSnippet = firstSnippets.get(i);
-            }
         }
     }
 
@@ -332,10 +331,63 @@ final class StorageDb extends SQLiteOpenHelper {
     }
 
     private static byte[] serializeMeta(Library.BookInfo book) {
-        return objectBytes(Library.metaFor(book));
+        if (book == null) return null;
+        try {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(512);
+            java.io.DataOutputStream out = new java.io.DataOutputStream(baos);
+            out.writeInt(META_MAGIC);
+            writeStr(out, book.title);
+            writeStr(out, book.author);
+            writeStr(out, book.fileName);
+            out.writeLong(book.addedAt);
+            out.writeLong(book.charCount);
+            out.writeDouble(book.dialoguePercent);
+            out.writeDouble(book.avgSentenceLength);
+            if (book.cover == null) {
+                out.writeInt(-1);
+            } else {
+                out.writeInt(book.cover.length);
+                out.write(book.cover);
+            }
+            out.writeInt(book.pageCount > 0 ? book.pageCount : book.pages.size());
+            out.writeInt(book.vocabCount > 0 ? book.vocabCount : book.vocab.size());
+            out.flush();
+            return baos.toByteArray();
+        } catch (IOException e) {
+            return null;
+        }
     }
 
     private static Library.BookInfo deserializeMeta(byte[] data) {
+        if (data != null && data.length >= 4) {
+            int magic = ((data[0] & 0xFF) << 24) | ((data[1] & 0xFF) << 16)
+                    | ((data[2] & 0xFF) << 8) | (data[3] & 0xFF);
+            if (magic == META_MAGIC) {
+                try {
+                    java.io.DataInputStream in = new java.io.DataInputStream(
+                            new ByteArrayInputStream(data, 4, data.length - 4));
+                    Library.BookInfo b = new Library.BookInfo();
+                    b.title = in.readUTF();
+                    b.author = in.readUTF();
+                    b.fileName = in.readUTF();
+                    b.addedAt = in.readLong();
+                    b.charCount = in.readLong();
+                    b.dialoguePercent = in.readDouble();
+                    b.avgSentenceLength = in.readDouble();
+                    int coverLen = in.readInt();
+                    if (coverLen >= 0) {
+                        b.cover = new byte[coverLen];
+                        in.readFully(b.cover);
+                    }
+                    b.pageCount = in.readInt();
+                    b.vocabCount = in.readInt();
+                    b.loaded = false;
+                    return b;
+                } catch (IOException e) {
+                    return null;
+                }
+            }
+        }
         Object o = readObject(data);
         return o instanceof Library.BookMeta ? ((Library.BookMeta) o).toBook() : null;
     }
@@ -424,9 +476,71 @@ final class StorageDb extends SQLiteOpenHelper {
 
     private static Library.BookInfo deserialize(byte[] data) {
         if (data == null || data.length == 0) return null;
-        Object o = readObject(data);
-        if (!(o instanceof Library.BookInfo)) return null;
-        Library.BookInfo book = (Library.BookInfo) o;
+        Library.BookInfo book = null;
+        if (data.length >= 4) {
+            int magic = ((data[0] & 0xFF) << 24) | ((data[1] & 0xFF) << 16)
+                    | ((data[2] & 0xFF) << 8) | (data[3] & 0xFF);
+            if (magic == BOOK_MAGIC) {
+                try {
+                    java.util.zip.InflaterInputStream inf = new java.util.zip.InflaterInputStream(
+                            new ByteArrayInputStream(data, 4, data.length - 4));
+                    java.io.DataInputStream in = new java.io.DataInputStream(inf);
+                    try {
+                        book = new Library.BookInfo();
+                        book.title = in.readUTF();
+                        book.author = in.readUTF();
+                        book.fileName = in.readUTF();
+                        book.index = in.readInt();
+                        book.addedAt = in.readLong();
+                        book.charCount = in.readLong();
+                        book.dialoguePercent = in.readDouble();
+                        book.avgSentenceLength = in.readDouble();
+                        int coverLen = in.readInt();
+                        if (coverLen >= 0) {
+                            book.cover = new byte[coverLen];
+                            in.readFully(book.cover);
+                        }
+                        book.pageCount = in.readInt();
+                        book.vocabCount = in.readInt();
+                        int rubySize = in.readInt();
+                        if (rubySize >= 0) {
+                            book.ruby = new HashMap<String, String>(rubySize * 2);
+                            for (int i = 0; i < rubySize; i++) {
+                                book.ruby.put(in.readUTF(), in.readUTF());
+                            }
+                        }
+                        int pageCount = in.readInt();
+                        book.pages = new ArrayList<Library.PageInfo>(pageCount);
+                        for (int i = 0; i < pageCount; i++) {
+                            Library.PageInfo page = new Library.PageInfo();
+                            page.number = in.readInt();
+                            page.text = in.readUTF();
+                            int vSize = in.readInt();
+                            page.vocab = new java.util.LinkedHashMap<String, Integer>(vSize * 2);
+                            for (int j = 0; j < vSize; j++) {
+                                page.vocab.put(in.readUTF(), in.readInt());
+                            }
+                            int sSize = in.readInt();
+                            page.snippets = new HashMap<String, String>(sSize * 2);
+                            for (int j = 0; j < sSize; j++) {
+                                page.snippets.put(in.readUTF(), "");
+                            }
+                            page.grams = readCountMap(in);
+                            book.pages.add(page);
+                        }
+                    } finally {
+                        in.close();
+                    }
+                } catch (IOException e) {
+                    return null;
+                }
+            }
+        }
+        if (book == null) {
+            Object o = readObject(data);
+            if (!(o instanceof Library.BookInfo)) return null;
+            book = (Library.BookInfo) o;
+        }
         Library.rebuildDerived(book);
         book.loaded = true;
         if (book.pageCount <= 0) book.pageCount = book.pages.size();

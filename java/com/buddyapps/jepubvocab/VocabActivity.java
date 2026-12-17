@@ -93,10 +93,16 @@ public class VocabActivity extends Activity {
         search.setHint("Search words");
         search.setTextSize(14);
         search.setSingleLine(true);
+        final Runnable searchDebounce = new Runnable() {
+            @Override public void run() { applyFilter(); }
+        };
         search.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
             @Override public void onTextChanged(CharSequence s, int a, int b, int c) { }
-            @Override public void afterTextChanged(Editable s) { applyFilter(); }
+            @Override public void afterTextChanged(Editable s) {
+                search.removeCallbacks(searchDebounce);
+                search.postDelayed(searchDebounce, 150);
+            }
         });
         root.addView(search);
 
@@ -272,48 +278,59 @@ public class VocabActivity extends Activity {
         }
 
         final int mode = sortMode;
+        final int generation = ++sortGeneration;
+        final ArrayList<Library.VocabEntry> sorted = new ArrayList<Library.VocabEntry>(allEntries);
         if ((mode == SORT_JITEN_FREQ || mode == SORT_JITEN_FREQ_ASC) && !JMDict.isLoaded()) {
-            // The full Jiten trie takes a moment to read; never do that on the UI
-            // thread or a cold sort can trip Android's ANR watchdog.
             countLabel.setText("Loading Jiten ranks…");
-            final int generation = ++sortGeneration;
-            new Thread(new Runnable() {
-                @Override public void run() {
-                    JitenRank.load(getApplicationContext());
-                    runOnUiThread(new Runnable() {
-                        @Override public void run() {
-                            if (isFinishing() || generation != sortGeneration) return;
-                            applySort();
-                        }
-                    });
-                }
-            }).start();
-            return;
+        } else {
+            countLabel.setText("Sorting…");
         }
-        ArrayList<Library.VocabEntry> sorted = new ArrayList<Library.VocabEntry>(allEntries);
-        Collections.sort(sorted, new Comparator<Library.VocabEntry>() {
-            @Override public int compare(Library.VocabEntry a, Library.VocabEntry b) {
-                String wa = a.word == null ? "" : a.word;
-                String wb = b.word == null ? "" : b.word;
-                if (mode == SORT_BOOK_FREQ || mode == SORT_BOOK_FREQ_ASC) {
-                    int c = mode == SORT_BOOK_FREQ
-                            ? Integer.compare(b.count, a.count)
-                            : Integer.compare(a.count, b.count);
-                    if (c != 0) return c;
-                    return wa.compareTo(wb);
-                }
+        new Thread(new Runnable() {
+            @Override public void run() {
+                final java.util.HashMap<String, Integer> rankMap;
                 if (mode == SORT_JITEN_FREQ || mode == SORT_JITEN_FREQ_ASC) {
-                    int ra = JitenRank.rank(wa);
-                    int rb = JitenRank.rank(wb);
-                    int c = mode == SORT_JITEN_FREQ
-                            ? Integer.compare(ra, rb) : Integer.compare(rb, ra);
-                    if (c != 0) return c;
-                    return wa.compareTo(wb);
+                    if (!JMDict.isLoaded()) JitenRank.load(getApplicationContext());
+                    rankMap = new java.util.HashMap<String, Integer>(sorted.size() * 2);
+                    for (int i = 0; i < sorted.size(); i++) {
+                        String w = sorted.get(i).word;
+                        if (w == null) w = "";
+                        if (!rankMap.containsKey(w)) {
+                            rankMap.put(w, JitenRank.rank(w));
+                        }
+                    }
+                } else {
+                    rankMap = null;
                 }
-                return mode == SORT_WORD_ASC ? wa.compareTo(wb) : wb.compareTo(wa);
+                Collections.sort(sorted, new Comparator<Library.VocabEntry>() {
+                    @Override public int compare(Library.VocabEntry a, Library.VocabEntry b) {
+                        String wa = a.word == null ? "" : a.word;
+                        String wb = b.word == null ? "" : b.word;
+                        if (mode == SORT_BOOK_FREQ || mode == SORT_BOOK_FREQ_ASC) {
+                            int c = mode == SORT_BOOK_FREQ
+                                    ? Integer.compare(b.count, a.count)
+                                    : Integer.compare(a.count, b.count);
+                            if (c != 0) return c;
+                            return wa.compareTo(wb);
+                        }
+                        if (mode == SORT_JITEN_FREQ || mode == SORT_JITEN_FREQ_ASC) {
+                            int ra = rankMap.get(wa);
+                            int rb = rankMap.get(wb);
+                            int c = mode == SORT_JITEN_FREQ
+                                    ? Integer.compare(ra, rb) : Integer.compare(rb, ra);
+                            if (c != 0) return c;
+                            return wa.compareTo(wb);
+                        }
+                        return mode == SORT_WORD_ASC ? wa.compareTo(wb) : wb.compareTo(wa);
+                    }
+                });
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        if (isFinishing() || generation != sortGeneration) return;
+                        setAllEntries(sorted);
+                    }
+                });
             }
-        });
-        setAllEntries(sorted);
+        }).start();
     }
 
     private static List<Library.VocabEntry> reversed(List<Library.VocabEntry> list) {

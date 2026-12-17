@@ -5,6 +5,8 @@ import android.content.Context;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 
 /**
  * Loads the precompiled LOUDS trie and JMdict entry table from
@@ -76,6 +78,30 @@ final class DictBin {
         return ((a[i] & 0xFF) << 16) | ((a[i + 1] & 0xFF) << 8) | (a[i + 2] & 0xFF);
     }
 
+    private static int[] readInts(DataInputStream in, int count) throws IOException {
+        byte[] buf = new byte[count * 4];
+        in.readFully(buf);
+        int[] out = new int[count];
+        ByteBuffer.wrap(buf).order(ByteOrder.BIG_ENDIAN).asIntBuffer().get(out);
+        return out;
+    }
+
+    private static char[] readChars(DataInputStream in, int count) throws IOException {
+        byte[] buf = new byte[count * 2];
+        in.readFully(buf);
+        char[] out = new char[count];
+        ByteBuffer.wrap(buf).order(ByteOrder.BIG_ENDIAN).asCharBuffer().get(out);
+        return out;
+    }
+
+    private static short[] readShorts(DataInputStream in, int count) throws IOException {
+        byte[] buf = new byte[count * 2];
+        in.readFully(buf);
+        short[] out = new short[count];
+        ByteBuffer.wrap(buf).order(ByteOrder.BIG_ENDIAN).asShortBuffer().get(out);
+        return out;
+    }
+
     static DictBin read(DataInputStream in) throws IOException {
         int magic = in.readInt();
         if (magic != MAGIC) throw new IOException("Bad dict.bin magic");
@@ -86,20 +112,16 @@ final class DictBin {
         d.nodeCount = in.readInt();
         int rootSize = in.readInt(); // always 65536
 
-        d.root = new int[rootSize];
-        for (int i = 0; i < rootSize; i++) d.root[i] = in.readInt();
+        d.root = readInts(in, rootSize);
 
         int loudsWords = in.readInt();
-        d.louds = new int[loudsWords];
-        for (int i = 0; i < loudsWords; i++) d.louds[i] = in.readInt();
+        d.louds = readInts(in, loudsWords);
 
         int selectCount = in.readInt();
         d.selectSample = in.readInt();
-        d.select = new int[selectCount];
-        for (int i = 0; i < selectCount; i++) d.select[i] = in.readInt();
+        d.select = readInts(in, selectCount);
 
-        d.labels = new char[d.nodeCount];
-        for (int i = 0; i < d.nodeCount; i++) d.labels[i] = in.readChar();
+        d.labels = readChars(in, d.nodeCount);
 
         d.meta = new byte[d.nodeCount];
         in.readFully(d.meta);
@@ -113,21 +135,19 @@ final class DictBin {
         in.readFully(d.formNodeId24);
 
         d.formToEntry = new int[d.formCount];
-        byte[] fe = new byte[3];
-        for (int i = 0; i < d.formCount; i++) {
-            in.readFully(fe);
-            d.formToEntry[i] = ((fe[0] & 0xFF) << 16) | ((fe[1] & 0xFF) << 8) | (fe[2] & 0xFF);
+        byte[] fe = new byte[d.formCount * 3];
+        in.readFully(fe);
+        for (int i = 0, p = 0; i < d.formCount; i++, p += 3) {
+            d.formToEntry[i] = ((fe[p] & 0xFF) << 16) | ((fe[p + 1] & 0xFF) << 8) | (fe[p + 2] & 0xFF);
         }
 
         d.entryCount = in.readInt();
-        d.entryConds = new short[d.entryCount];
-        for (int i = 0; i < d.entryCount; i++) d.entryConds[i] = in.readShort();
+        d.entryConds = readShorts(in, d.entryCount);
 
         d.entryContent = new byte[(d.entryCount + 7) / 8];
         in.readFully(d.entryContent);
 
-        d.entryOffsets = new int[d.entryCount + 1];
-        for (int i = 0; i <= d.entryCount; i++) d.entryOffsets[i] = in.readInt();
+        d.entryOffsets = readInts(in, d.entryCount + 1);
 
         int blobLen = in.readInt();
         d.entryBlob = new byte[blobLen];
@@ -175,6 +195,15 @@ final class DictBin {
         int first = zCur - node + 2;
         int count = zNext - zCur - 1;
         if (count <= 0) return -1;
+        if (count <= 16) {
+            int end = first + count;
+            for (int i = first; i < end; i++) {
+                char lc = labels[i];
+                if (lc == c) return i;
+                if (lc > c) return -1;
+            }
+            return -1;
+        }
         int lo = first;
         int hi = first + count - 1;
         while (lo <= hi) {

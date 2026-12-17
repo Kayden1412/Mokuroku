@@ -25,6 +25,39 @@ final class Deinflector {
 
     private static final Map<String, List<DeinflectorRules.Rule>> TRANSFORMS;
     private static final int MAX_LENGTH;
+    private static final RevNode REV_ROOT = new RevNode();
+
+    private static final class RevNode {
+        char[] keys;
+        RevNode[] children;
+        List<DeinflectorRules.Rule> rules;
+
+        RevNode child(char c) {
+            if (keys == null) return null;
+            for (int i = 0; i < keys.length; i++) {
+                if (keys[i] == c) return children[i];
+            }
+            return null;
+        }
+
+        RevNode getOrAdd(char c) {
+            RevNode existing = child(c);
+            if (existing != null) return existing;
+            int n = keys == null ? 0 : keys.length;
+            char[] nk = new char[n + 1];
+            RevNode[] nc = new RevNode[n + 1];
+            if (n > 0) {
+                System.arraycopy(keys, 0, nk, 0, n);
+                System.arraycopy(children, 0, nc, 0, n);
+            }
+            nk[n] = c;
+            RevNode added = new RevNode();
+            nc[n] = added;
+            keys = nk;
+            children = nc;
+            return added;
+        }
+    }
 
     static {
         TRANSFORMS = new HashMap<String, List<DeinflectorRules.Rule>>();
@@ -37,6 +70,13 @@ final class Deinflector {
             }
             list.add(rule);
             max = Math.max(max, rule.from.codePointCount(0, rule.from.length()));
+
+            RevNode node = REV_ROOT;
+            for (int i = rule.from.length() - 1; i >= 0; i--) {
+                node = node.getOrAdd(rule.from.charAt(i));
+            }
+            if (node.rules == null) node.rules = new ArrayList<DeinflectorRules.Rule>();
+            node.rules.add(rule);
         }
         MAX_LENGTH = max;
     }
@@ -82,14 +122,15 @@ final class Deinflector {
         if (conditions != DeinflectorRules.NONE) {
             visitor.visit(text, conditions, steps);
         }
-        int start = Math.min(MAX_LENGTH, len);
-        for (int i = start; i > 0; i--) {
-            int from = len - i;
-            String suffix = text.substring(from);
-            List<DeinflectorRules.Rule> rules = TRANSFORMS.get(suffix);
-            if (rules != null) {
-                String prefix = text.substring(0, from);
-                for (DeinflectorRules.Rule rule : rules) {
+        int minPos = Math.max(0, len - MAX_LENGTH);
+        RevNode node = REV_ROOT;
+        for (int pos = len - 1; pos >= minPos; pos--) {
+            node = node.child(text.charAt(pos));
+            if (node == null) break;
+            if (node.rules != null) {
+                String prefix = text.substring(0, pos);
+                for (int r = 0; r < node.rules.size(); r++) {
+                    DeinflectorRules.Rule rule = node.rules.get(r);
                     if (conditions != DeinflectorRules.NONE
                             && (conditions & rule.conditionsIn) == 0) continue;
                     recurseBmp(prefix + rule.to, rule.conditionsOut, steps + 1, visitor);

@@ -188,10 +188,16 @@ public class MainActivity extends Activity {
         list.setOnItemClickListener(click);
         grid.setOnItemClickListener(click);
 
+        final Runnable searchDebounce = new Runnable() {
+            @Override public void run() { refresh(); }
+        };
         search.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
             @Override public void onTextChanged(CharSequence s, int a, int b, int c) { }
-            @Override public void afterTextChanged(Editable s) { refresh(); }
+            @Override public void afterTextChanged(Editable s) {
+                search.removeCallbacks(searchDebounce);
+                search.postDelayed(searchDebounce, 150);
+            }
         });
 
         updateButtons();

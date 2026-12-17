@@ -123,6 +123,9 @@ public final class Library {
             return cachedKnownStates;
         }
         synchronized (Library.class) {
+            if (generation != coverageGeneration.get()) {
+                return new ConcurrentHashMap<String, Integer>();
+            }
             if (cachedKnownGen != generation || cachedKnownStates == null) {
                 cachedKnownStates = new ConcurrentHashMap<String, Integer>(4096);
                 cachedKnownGen = generation;
@@ -339,33 +342,85 @@ public final class Library {
      * extracted text, vocabulary and resized cover. The source file is staged
      * in the cache directory just for the parse, then deleted.
      */
-    public static synchronized int importUris(Context c, List<Uri> uris) {
+    public static synchronized int importUris(final Context c, List<Uri> uris) {
         ensureDb(c);
         ensureDictionaries(c);
         HashSet<String> known = new HashSet<String>();
         for (BookInfo b : books) known.add(b.fileName);
-        int added = 0;
+        final ArrayList<Uri> taskUris = new ArrayList<Uri>();
+        final ArrayList<String> taskNames = new ArrayList<String>();
         for (int i = 0; i < uris.size(); i++) {
             Uri uri = uris.get(i);
             String name = sanitize(displayName(c, uri));
             if (!name.toLowerCase().endsWith(".epub")) name += ".epub";
             if (known.contains(name)) continue;
-            File tmp = new File(c.getCacheDir(),
-                    "import_" + System.currentTimeMillis() + "_" + i + ".epub");
-            try {
-                if (!streamToFile(c, uri, tmp)) continue;
-                BookInfo book = parseEpub(tmp, name, System.currentTimeMillis());
-                if (book != null) {
-                    db.clearProfiles();
-                    db.insertBook(book);
-                    books.add(book);
-                    known.add(name);
-                    added++;
+            known.add(name);
+            taskUris.add(uri);
+            taskNames.add(name);
+        }
+        int added = 0;
+        if (taskUris.size() <= 1) {
+            for (int i = 0; i < taskUris.size(); i++) {
+                File tmp = new File(c.getCacheDir(),
+                        "import_" + System.currentTimeMillis() + "_" + i + ".epub");
+                try {
+                    if (!streamToFile(c, taskUris.get(i), tmp)) continue;
+                    BookInfo book = parseEpub(tmp, taskNames.get(i), System.currentTimeMillis());
+                    if (book != null) {
+                        db.clearProfiles();
+                        db.insertBook(book);
+                        books.add(book);
+                        added++;
+                    }
+                } catch (Throwable e) {
+                    // One bad file must not abort the rest of the import.
+                } finally {
+                    tmp.delete();
                 }
-            } catch (Throwable e) {
-                // One bad file must not abort the rest of the import.
-            } finally {
-                tmp.delete();
+            }
+        } else {
+            int threads = Math.min(4, Math.max(2, Runtime.getRuntime().availableProcessors()));
+            java.util.concurrent.ExecutorService pool =
+                    java.util.concurrent.Executors.newFixedThreadPool(threads);
+            ArrayList<java.util.concurrent.Future<BookInfo>> futures =
+                    new ArrayList<java.util.concurrent.Future<BookInfo>>(taskUris.size());
+            final long baseTs = System.currentTimeMillis();
+            for (int i = 0; i < taskUris.size(); i++) {
+                final int idx = i;
+                final Uri uri = taskUris.get(i);
+                final String name = taskNames.get(i);
+                futures.add(pool.submit(new java.util.concurrent.Callable<BookInfo>() {
+                    @Override public BookInfo call() {
+                        File tmp = new File(c.getCacheDir(),
+                                "import_" + baseTs + "_" + idx + ".epub");
+                        try {
+                            if (!streamToFile(c, uri, tmp)) return null;
+                            return parseEpub(tmp, name, System.currentTimeMillis());
+                        } catch (Throwable e) {
+                            return null;
+                        } finally {
+                            tmp.delete();
+                        }
+                    }
+                }));
+            }
+            pool.shutdown();
+            boolean clearedProfiles = false;
+            for (java.util.concurrent.Future<BookInfo> f : futures) {
+                try {
+                    BookInfo book = f.get();
+                    if (book != null) {
+                        if (!clearedProfiles) {
+                            db.clearProfiles();
+                            clearedProfiles = true;
+                        }
+                        db.insertBook(book);
+                        books.add(book);
+                        added++;
+                    }
+                } catch (Throwable e) {
+                    // One bad file must not abort the rest of the import.
+                }
             }
         }
         if (added > 0) {
@@ -570,9 +625,11 @@ public final class Library {
             if (encoded != null) db.saveCoverageIndex(meta.fileName, encoded);
         }
         Coverage cov = idx.compute(known, sharedKnownCache(generation));
-        if (generation == coverageGeneration.get()) {
-            meta.coverage = cov;
-            db.saveCoverage(meta.fileName, cov);
+        synchronized (Library.class) {
+            if (generation == coverageGeneration.get()) {
+                meta.coverage = cov;
+                db.saveCoverage(meta.fileName, cov);
+            }
         }
         return cov;
     }
@@ -914,15 +971,26 @@ public final class Library {
         if (full == null) return new ArrayList<VocabEntry>();
         book = full;
         final HashMap<String, Integer> order = new HashMap<String, Integer>();
-        final int[] seq = new int[1];
-        Tokenizer.TokenConsumer collector = new Tokenizer.TokenConsumer() {
-            @Override public void onToken(String word, int startOffset) {
-                if (!order.containsKey(word)) order.put(word, seq[0]++);
+        boolean hasChrono = !book.pages.isEmpty()
+                && (book.pages.get(0).vocab instanceof java.util.LinkedHashMap);
+        if (hasChrono) {
+            int seq = 0;
+            for (PageInfo page : book.pages) {
+                for (String word : page.vocab.keySet()) {
+                    if (!order.containsKey(word)) order.put(word, seq++);
+                }
             }
-        };
-        Tokenizer.RubyHints hints = Tokenizer.RubyHints.of(book.ruby);
-        for (PageInfo page : book.pages) {
-            Tokenizer.tokenize(page.text, hints, collector);
+        } else {
+            final int[] seq = new int[1];
+            Tokenizer.TokenConsumer collector = new Tokenizer.TokenConsumer() {
+                @Override public void onToken(String word, int startOffset) {
+                    if (!order.containsKey(word)) order.put(word, seq[0]++);
+                }
+            };
+            Tokenizer.RubyHints hints = Tokenizer.RubyHints.of(book.ruby);
+            for (PageInfo page : book.pages) {
+                Tokenizer.tokenize(page.text, hints, collector);
+            }
         }
         ArrayList<VocabEntry> out = new ArrayList<VocabEntry>(book.vocab);
         Collections.sort(out, new Comparator<VocabEntry>() {
@@ -2060,7 +2128,7 @@ public final class Library {
     private static HashMap<String, Integer> tokenize(final String text,
                                                      final Map<String, String> snippets,
                                                      Tokenizer.RubyHints hints) {
-        final HashMap<String, Integer> counts = new HashMap<String, Integer>();
+        final HashMap<String, Integer> counts = new java.util.LinkedHashMap<String, Integer>();
         Tokenizer.tokenize(text, hints, new Tokenizer.TokenConsumer() {
             @Override public void onToken(String word, int startOffset) {
                 Integer old = counts.get(word);
@@ -2328,7 +2396,7 @@ public final class Library {
         private static final long serialVersionUID = 1L;
         public int number;
         public String text = "";
-        public HashMap<String, Integer> vocab = new HashMap<String, Integer>();
+        public HashMap<String, Integer> vocab = new java.util.LinkedHashMap<String, Integer>();
         public ArrayList<VocabEntry> vocabList = new ArrayList<VocabEntry>();
         public HashMap<String, String> snippets = new HashMap<String, String>();
         public HashMap<String, Integer> grams = new HashMap<String, Integer>();
