@@ -36,11 +36,12 @@ final class StorageDb extends SQLiteOpenHelper {
     private static final String PROFILES = "profiles";
     private static final String DB_NAME = "mokuroku.db";
     // Bump together with Library.CACHE_VERSION when the stored format changes.
-    private static final int DB_VERSION = 20;
+    private static final int DB_VERSION = 21;
     private static final int CHUNK_BYTES = 256 * 1024;
     private static final String KNOWN_OVERRIDES = "known_overrides";
     private static final String ANKI_KNOWN = "anki_known";
     private static final String COVERAGE = "coverage";
+    private static final String COVERAGE_INDEX = "coverage_index";
 
     private final Context appContext;
 
@@ -56,6 +57,7 @@ final class StorageDb extends SQLiteOpenHelper {
         createProfiles(db);
         createKnownTables(db);
         createCoverage(db);
+        createCoverageIndex(db);
     }
 
     private static void createBooks(SQLiteDatabase db) {
@@ -91,6 +93,11 @@ final class StorageDb extends SQLiteOpenHelper {
                 + " total_occ INTEGER, occ_total INTEGER, mature_uni INTEGER,"
                 + " young_uni INTEGER, total_uni INTEGER, uni_total INTEGER,"
                 + " readable_sent INTEGER, i1_sent INTEGER, sent_total INTEGER)");
+    }
+
+    private static void createCoverageIndex(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS " + COVERAGE_INDEX
+                + " (book_id INTEGER PRIMARY KEY, data BLOB)");
     }
 
     @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
@@ -141,6 +148,9 @@ final class StorageDb extends SQLiteOpenHelper {
             retokenizeAll(db);
             db.execSQL("DELETE FROM " + COVERAGE);
         }
+        if (oldVersion < 21) {
+            createCoverageIndex(db);
+        }
     }
 
     private void retokenizeAll(SQLiteDatabase db) {
@@ -171,6 +181,13 @@ final class StorageDb extends SQLiteOpenHelper {
             if (data == null || meta == null) continue;
             db.delete(CHUNKS, "book_id=?", new String[]{String.valueOf(id)});
             writeChunks(db, id, data);
+            byte[] covIdx = Library.buildCoverageIndexBytes(book);
+            if (covIdx != null) {
+                ContentValues icv = new ContentValues();
+                icv.put("book_id", id);
+                icv.put("data", covIdx);
+                db.insertWithOnConflict(COVERAGE_INDEX, null, icv, SQLiteDatabase.CONFLICT_REPLACE);
+            }
             ContentValues cv = new ContentValues();
             cv.put("size", data.length);
             cv.put("meta", meta);
@@ -625,6 +642,7 @@ final class StorageDb extends SQLiteOpenHelper {
         String where = "book_id IN (SELECT _id FROM " + BOOKS + " WHERE name=?)";
         db.execSQL("DELETE FROM " + CHUNKS + " WHERE " + where, args);
         db.execSQL("DELETE FROM " + PROFILES + " WHERE " + where, args);
+        db.execSQL("DELETE FROM " + COVERAGE_INDEX + " WHERE " + where, args);
         db.delete(BOOKS, "name=?", new String[]{name});
     }
 
@@ -632,6 +650,7 @@ final class StorageDb extends SQLiteOpenHelper {
         SQLiteDatabase db = getWritableDatabase();
         db.delete(CHUNKS, null, null);
         db.delete(PROFILES, null, null);
+        db.delete(COVERAGE_INDEX, null, null);
         db.delete(BOOKS, null, null);
         db.delete(COVERAGE, null, null);
     }
@@ -737,6 +756,33 @@ final class StorageDb extends SQLiteOpenHelper {
 
     synchronized void clearCoverage() {
         getWritableDatabase().delete(COVERAGE, null, null);
+    }
+
+    synchronized void saveCoverageIndex(String name, byte[] data) {
+        if (name == null || data == null) return;
+        SQLiteDatabase db = getWritableDatabase();
+        Cursor c = db.query(BOOKS, new String[]{"_id"}, "name=?", new String[]{name}, null, null, null);
+        long bookId = -1;
+        try {
+            if (c.moveToFirst()) bookId = c.getLong(0);
+        } finally { c.close(); }
+        if (bookId < 0) return;
+        ContentValues cv = new ContentValues();
+        cv.put("book_id", bookId);
+        cv.put("data", data);
+        db.insertWithOnConflict(COVERAGE_INDEX, null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+    }
+
+    synchronized byte[] loadCoverageIndex(String name) {
+        if (name == null) return null;
+        Cursor c = getReadableDatabase().rawQuery(
+                "SELECT c.data FROM " + COVERAGE_INDEX + " c JOIN " + BOOKS
+                        + " b ON c.book_id=b._id WHERE b.name=?",
+                new String[]{name});
+        try {
+            if (!c.moveToFirst()) return null;
+            return c.getBlob(0);
+        } finally { c.close(); }
     }
 
     synchronized void checkpoint() {

@@ -8,6 +8,7 @@ import android.graphics.BitmapFactory;
 import android.net.Uri;
 import android.provider.OpenableColumns;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -29,8 +30,11 @@ import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.zip.DeflaterOutputStream;
+import java.util.zip.InflaterInputStream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -102,13 +106,30 @@ public final class Library {
         ensureDb(c);
         db.clearCoverage();
         for (BookInfo b : books) b.coverage = null;
+        cachedKnownStates = null;
+        cachedKnownGen = -1;
         coverageGeneration.incrementAndGet();
     }
 
     private static final java.util.concurrent.atomic.AtomicInteger coverageGeneration =
             new java.util.concurrent.atomic.AtomicInteger();
+    private static volatile int cachedKnownGen = -1;
+    private static volatile ConcurrentHashMap<String, Integer> cachedKnownStates = null;
 
     static int coverageGeneration() { return coverageGeneration.get(); }
+
+    static ConcurrentHashMap<String, Integer> sharedKnownCache(int generation) {
+        if (cachedKnownGen == generation && cachedKnownStates != null) {
+            return cachedKnownStates;
+        }
+        synchronized (Library.class) {
+            if (cachedKnownGen != generation || cachedKnownStates == null) {
+                cachedKnownStates = new ConcurrentHashMap<String, Integer>(4096);
+                cachedKnownGen = generation;
+            }
+            return cachedKnownStates;
+        }
+    }
 
     /**
      * Loads only metadata at launch. Dictionaries, page text and similarity
@@ -536,21 +557,22 @@ public final class Library {
 
     static Coverage computeAndCacheCoverage(Context c, BookInfo meta, Map<String, Integer> known, int generation) {
         if (meta == null) return new Coverage();
-        synchronized (Library.class) {
-            if (meta.coverage != null) return meta.coverage;
-        }
-        BookInfo full;
-        synchronized (Library.class) {
-            full = meta.loaded ? meta : db.loadBook(meta.fileName);
-        }
-        if (full == null) return new Coverage();
+        if (meta.coverage != null) return meta.coverage;
+        ensureDb(c);
         ensureDictionaries(c);
-        Coverage cov = computeCoverageWithKnown(full, known);
-        synchronized (Library.class) {
-            if (generation == coverageGeneration.get()) {
-                meta.coverage = cov;
-                db.saveCoverage(meta.fileName, cov);
-            }
+        byte[] idxBytes = db.loadCoverageIndex(meta.fileName);
+        CoverageIndex idx = idxBytes != null ? CoverageIndex.fromBytes(idxBytes) : null;
+        if (idx == null) {
+            BookInfo full = meta.loaded ? meta : db.loadBook(meta.fileName);
+            if (full == null) return new Coverage();
+            idx = CoverageIndex.build(full);
+            byte[] encoded = idx.toBytes();
+            if (encoded != null) db.saveCoverageIndex(meta.fileName, encoded);
+        }
+        Coverage cov = idx.compute(known, sharedKnownCache(generation));
+        if (generation == coverageGeneration.get()) {
+            meta.coverage = cov;
+            db.saveCoverage(meta.fileName, cov);
         }
         return cov;
     }
@@ -589,6 +611,198 @@ public final class Library {
         int st = KnownWords.stateFromMap(known, word);
         local.put(word, st);
         return st;
+    }
+
+    private static int resolveStateShared(Map<String, Integer> known,
+                                          ConcurrentHashMap<String, Integer> shared, String word) {
+        if (word == null) return KnownWords.UNKNOWN;
+        Integer cached = shared.get(word);
+        if (cached != null) return cached;
+        int st = KnownWords.stateFromMap(known, word);
+        shared.putIfAbsent(word, st);
+        return st;
+    }
+
+    static byte[] buildCoverageIndexBytes(BookInfo book) {
+        if (book == null) return null;
+        return CoverageIndex.build(book).toBytes();
+    }
+
+    /** Compact per-book coverage index eliminating re-tokenization on KnownWords changes. */
+    static final class CoverageIndex {
+        private static final int MAGIC = 0x4D4B4331; // MKC1
+        final String[] vocabWords;
+        final int[] vocabCounts;
+        final String[] contentWords;
+        final int[] sentLengths;
+        final int[] sentTokens;
+
+        CoverageIndex(String[] vocabWords, int[] vocabCounts, String[] contentWords,
+                      int[] sentLengths, int[] sentTokens) {
+            this.vocabWords = vocabWords;
+            this.vocabCounts = vocabCounts;
+            this.contentWords = contentWords;
+            this.sentLengths = sentLengths;
+            this.sentTokens = sentTokens;
+        }
+
+        static CoverageIndex build(BookInfo book) {
+            HashMap<String, Integer> vocab = book.vocabMap != null
+                    ? book.vocabMap : new HashMap<String, Integer>();
+            int vn = vocab.size();
+            String[] vWords = new String[vn];
+            int[] vCounts = new int[vn];
+            int vi = 0;
+            for (Map.Entry<String, Integer> e : vocab.entrySet()) {
+                vWords[vi] = e.getKey() != null ? e.getKey() : "";
+                vCounts[vi] = e.getValue() == null ? 0 : e.getValue();
+                vi++;
+            }
+
+            final HashMap<String, Integer> wordToId = new HashMap<String, Integer>();
+            final ArrayList<String> cWords = new ArrayList<String>();
+            final ArrayList<Integer> sLens = new ArrayList<Integer>();
+            final int[][] tokBuf = { new int[4096] };
+            final int[] tokLen = { 0 };
+
+            if (book.pages != null) {
+                Tokenizer.RubyHints hints = Tokenizer.RubyHints.of(book.ruby);
+                for (PageInfo p : book.pages) {
+                    if (p == null || p.text == null) continue;
+                    List<String> sentences = splitSentences(p.text);
+                    for (String s : sentences) {
+                        if (s == null) continue;
+                        final int startTok = tokLen[0];
+                        Tokenizer.tokenize(s, hints, new Tokenizer.TokenConsumer() {
+                            @Override public void onToken(String word, int startOffset) {
+                                if (!Tokenizer.isKeepableWord(word)) return;
+                                if (!JMDict.isContentWord(word)) return;
+                                Integer id = wordToId.get(word);
+                                if (id == null) {
+                                    id = cWords.size();
+                                    wordToId.put(word, id);
+                                    cWords.add(word);
+                                }
+                                int pos = tokLen[0];
+                                if (pos == tokBuf[0].length) {
+                                    tokBuf[0] = Arrays.copyOf(tokBuf[0], tokBuf[0].length * 2);
+                                }
+                                tokBuf[0][pos] = id;
+                                tokLen[0] = pos + 1;
+                            }
+                        });
+                        int len = tokLen[0] - startTok;
+                        if (len > 0) sLens.add(len);
+                    }
+                }
+            }
+
+            int[] lengths = new int[sLens.size()];
+            for (int i = 0; i < sLens.size(); i++) lengths[i] = sLens.get(i);
+            return new CoverageIndex(
+                    vWords,
+                    vCounts,
+                    cWords.toArray(new String[cWords.size()]),
+                    lengths,
+                    Arrays.copyOf(tokBuf[0], tokLen[0])
+            );
+        }
+
+        Coverage compute(Map<String, Integer> known, ConcurrentHashMap<String, Integer> shared) {
+            Coverage cov = new Coverage();
+            for (int i = 0; i < vocabWords.length; i++) {
+                int count = vocabCounts[i];
+                cov.uniTotal++;
+                cov.occTotal += count;
+                int st = resolveStateShared(known, shared, vocabWords[i]);
+                if (st == KnownWords.MATURE) {
+                    cov.matureUni++; cov.matureOcc += count; cov.totalUni++; cov.totalOcc += count;
+                } else if (st == KnownWords.YOUNG) {
+                    cov.youngUni++; cov.youngOcc += count; cov.totalUni++; cov.totalOcc += count;
+                }
+            }
+            byte[] wordState = new byte[contentWords.length];
+            for (int u = 0; u < contentWords.length; u++) {
+                wordState[u] = (byte) resolveStateShared(known, shared, contentWords[u]);
+            }
+            int pos = 0;
+            for (int i = 0; i < sentLengths.length; i++) {
+                int len = sentLengths[i];
+                int unknown = 0;
+                for (int j = 0; j < len; j++) {
+                    if (wordState[sentTokens[pos++]] == KnownWords.UNKNOWN) unknown++;
+                }
+                cov.sentTotal++;
+                if (unknown == 0) cov.readableSent++;
+                else if (unknown == 1) cov.i1Sent++;
+            }
+            return cov;
+        }
+
+        byte[] toBytes() {
+            try {
+                ByteArrayOutputStream baos = new ByteArrayOutputStream(4096);
+                DeflaterOutputStream def = new DeflaterOutputStream(baos);
+                DataOutputStream out = new DataOutputStream(def);
+                out.writeInt(MAGIC);
+                out.writeInt(vocabWords.length);
+                for (int i = 0; i < vocabWords.length; i++) {
+                    out.writeUTF(vocabWords[i]);
+                    out.writeInt(vocabCounts[i]);
+                }
+                out.writeInt(contentWords.length);
+                for (int i = 0; i < contentWords.length; i++) {
+                    out.writeUTF(contentWords[i]);
+                }
+                out.writeInt(sentLengths.length);
+                for (int i = 0; i < sentLengths.length; i++) {
+                    out.writeInt(sentLengths[i]);
+                }
+                out.writeInt(sentTokens.length);
+                for (int i = 0; i < sentTokens.length; i++) {
+                    out.writeInt(sentTokens[i]);
+                }
+                out.close();
+                return baos.toByteArray();
+            } catch (IOException e) {
+                return null;
+            }
+        }
+
+        static CoverageIndex fromBytes(byte[] raw) {
+            if (raw == null || raw.length == 0) return null;
+            try {
+                DataInputStream in = new DataInputStream(
+                        new InflaterInputStream(new ByteArrayInputStream(raw)));
+                if (in.readInt() != MAGIC) { in.close(); return null; }
+                int vn = in.readInt();
+                String[] vWords = new String[vn];
+                int[] vCounts = new int[vn];
+                for (int i = 0; i < vn; i++) {
+                    vWords[i] = in.readUTF();
+                    vCounts[i] = in.readInt();
+                }
+                int un = in.readInt();
+                String[] cWords = new String[un];
+                for (int i = 0; i < un; i++) {
+                    cWords[i] = in.readUTF();
+                }
+                int sn = in.readInt();
+                int[] sLens = new int[sn];
+                for (int i = 0; i < sn; i++) {
+                    sLens[i] = in.readInt();
+                }
+                int tn = in.readInt();
+                int[] sToks = new int[tn];
+                for (int i = 0; i < tn; i++) {
+                    sToks[i] = in.readInt();
+                }
+                in.close();
+                return new CoverageIndex(vWords, vCounts, cWords, sLens, sToks);
+            } catch (IOException e) {
+                return null;
+            }
+        }
     }
 
     private static void computeSentenceCoverage(BookInfo book, final Map<String, Integer> known,
