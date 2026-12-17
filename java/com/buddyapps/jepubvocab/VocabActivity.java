@@ -1,6 +1,7 @@
 package com.buddyapps.jepubvocab;
 
 import android.app.Activity;
+import android.content.DialogInterface;
 import android.os.Bundle;
 import android.text.Editable;
 import android.text.TextWatcher;
@@ -8,17 +9,19 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
+import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ListView;
-import android.widget.Spinner;
 import android.widget.TextView;
 
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 public class VocabActivity extends Activity {
 
@@ -63,7 +66,12 @@ public class VocabActivity extends Activity {
     private ArrayAdapter<Library.VocabEntry> adapter;
     private TextView countLabel;
     private EditText search;
-    private Spinner sortSpinner;
+    private Button sortButton;
+    private Button filterButton;
+    private TextView filterSummary;
+    private int stateMask;
+    private boolean stateExclude;
+    private final HashMap<String, Integer> stateCache = new HashMap<String, Integer>();
     private boolean oneBook;
     private Library.BookInfo book;
     private int sortMode;
@@ -78,21 +86,29 @@ public class VocabActivity extends Activity {
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
+        Ui.applyWindowStyle(this);
         int bookIndex = getIntent().getIntExtra("book", -1);
         oneBook = bookIndex >= 0 && bookIndex < Library.books.size();
         if (oneBook) Library.ensureBookLoaded(this, bookIndex);
         book = oneBook ? Library.books.get(bookIndex) : null;
         sortMode = getSharedPreferences("mokuroku", MODE_PRIVATE)
                 .getInt("vocabSort", SORT_BOOK_FREQ);
+        stateMask = getSharedPreferences("mokuroku", MODE_PRIVATE)
+                .getInt("vocab_state_mask", 0) & 7;
+        stateExclude = getSharedPreferences("mokuroku", MODE_PRIVATE)
+                .getBoolean("vocab_state_exclude", false) && stateMask != 0;
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(16, 12, 16, 8);
+        root.setBackgroundColor(Ui.bg(this));
+        root.addView(Ui.topBar(this, oneBook ? book.title : "All vocabulary", true));
 
-        search = new EditText(this);
-        search.setHint("Search words");
-        search.setTextSize(14);
-        search.setSingleLine(true);
+        EditText[] searchRef = new EditText[1];
+        LinearLayout searchBar = Ui.searchBar(this, "Search words", searchRef);
+        search = searchRef[0];
+        LinearLayout.LayoutParams sblp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sblp.setMargins(Ui.dp(this, 16), Ui.dp(this, 4), Ui.dp(this, 16), Ui.dp(this, 6));
         final Runnable searchDebounce = new Runnable() {
             @Override public void run() { applyFilter(); }
         };
@@ -104,42 +120,48 @@ public class VocabActivity extends Activity {
                 search.postDelayed(searchDebounce, 150);
             }
         });
-        root.addView(search);
+        root.addView(searchBar, sblp);
 
         LinearLayout top = new LinearLayout(this);
         top.setOrientation(LinearLayout.HORIZONTAL);
         top.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        top.setPadding(Ui.dp(this, 16), 0, Ui.dp(this, 16), Ui.dp(this, 4));
         countLabel = Ui.label(this, "", 12, Ui.secondary(this), false);
         countLabel.setLayoutParams(new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        sortSpinner = new Spinner(this);
-        sortSpinner.setPrompt("Sort vocabulary");
-        final int[] modes = oneBook ? BOOK_MODES : ALL_MODES;
-        final String[] labels = oneBook ? BOOK_LABELS : ALL_LABELS;
-        ArrayAdapter<String> sortAdapter = new ArrayAdapter<String>(this,
-                android.R.layout.simple_spinner_item, labels);
-        sortAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        sortSpinner.setAdapter(sortAdapter);
-        sortSpinner.setSelection(positionOf(modes, sortMode), false);
-        sortSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            @Override public void onItemSelected(AdapterView<?> parent, View view,
-                                                 int position, long id) {
-                int selected = modes[position];
-                if (selected == sortMode) return;
-                sortMode = selected;
-                getSharedPreferences("mokuroku", MODE_PRIVATE).edit()
-                        .putInt("vocabSort", sortMode).apply();
-                applySort();
-            }
-            @Override public void onNothingSelected(AdapterView<?> parent) { }
+        sortButton = Ui.tonalButton(this, "", new View.OnClickListener() {
+            @Override public void onClick(View v) { chooseSort(); }
         });
+        sortButton.setSingleLine(true);
+        sortButton.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        updateSortButton();
         top.addView(countLabel);
-        top.addView(sortSpinner);
+        top.addView(sortButton);
         root.addView(top);
+
+        LinearLayout filterRow = new LinearLayout(this);
+        filterRow.setOrientation(LinearLayout.HORIZONTAL);
+        filterRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        filterRow.setPadding(Ui.dp(this, 16), 0, Ui.dp(this, 16), Ui.dp(this, 6));
+        filterButton = Ui.tonalButton(this, "Filter", new View.OnClickListener() {
+            @Override public void onClick(View v) { chooseStateFilter(); }
+        });
+        filterButton.setSingleLine(true);
+        filterSummary = Ui.label(this, "", 12, Ui.secondary(this), false);
+        filterSummary.setPadding(Ui.dp(this, 8), 0, 0, 0);
+        filterRow.addView(filterButton);
+        filterRow.addView(filterSummary, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        root.addView(filterRow);
+        updateFilterUi();
 
         ListView list = new ListView(this);
         list.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        list.setDivider(null);
+        list.setDividerHeight(Ui.dp(this, 8));
+        list.setPadding(Ui.dp(this, 12), Ui.dp(this, 4), Ui.dp(this, 12), Ui.dp(this, 16));
+        list.setClipToPadding(false);
         adapter = new ArrayAdapter<Library.VocabEntry>(this,
                 android.R.layout.simple_list_item_1, entries) {
             @Override public View getView(int position, View convertView, ViewGroup parent) {
@@ -153,7 +175,10 @@ public class VocabActivity extends Activity {
                 } else {
                     row = new LinearLayout(VocabActivity.this);
                     row.setOrientation(LinearLayout.VERTICAL);
-                    row.setPadding(16, 10, 16, 10);
+                    row.setPadding(Ui.dp(VocabActivity.this, 12), Ui.dp(VocabActivity.this, 10),
+                            Ui.dp(VocabActivity.this, 12), Ui.dp(VocabActivity.this, 10));
+                    row.setBackground(Ui.rippleSurface(VocabActivity.this,
+                            Ui.surfaceContainer(VocabActivity.this), 14, true));
                     holder = new Row();
                     holder.word = Ui.label(VocabActivity.this, "",
                             16, Ui.primary(VocabActivity.this), true);
@@ -184,7 +209,9 @@ public class VocabActivity extends Activity {
                 final Library.VocabEntry entry = entries.get(pos);
                 Ui.wordDialog(VocabActivity.this, entry.word, entry.snippet, new Runnable() {
                     @Override public void run() {
-                        if (adapter != null) adapter.notifyDataSetChanged();
+                        stateCache.clear();
+                        if (stateMask != 0) applyFilter();
+                        else if (adapter != null) adapter.notifyDataSetChanged();
                     }
                 });
             }
@@ -201,7 +228,7 @@ public class VocabActivity extends Activity {
             countLabel.setText("Building vocabulary…");
             if (sortMode == SORT_CHRONO || sortMode == SORT_CHRONO_LAST) {
                 sortMode = SORT_BOOK_FREQ;
-                sortSpinner.setSelection(positionOf(ALL_MODES, sortMode), false);
+                updateSortButton();
             }
             new Thread(new Runnable() {
                 @Override public void run() {
@@ -230,23 +257,113 @@ public class VocabActivity extends Activity {
         return 0;
     }
 
+    private void chooseSort() {
+        final int[] modes = oneBook ? BOOK_MODES : ALL_MODES;
+        final String[] labels = oneBook ? BOOK_LABELS : ALL_LABELS;
+        int selected = positionOf(modes, sortMode);
+        Ui.showChoiceDialog(this, "Sort vocabulary", labels, selected,
+                new DialogInterface.OnClickListener() {
+            @Override public void onClick(DialogInterface d, int which) {
+                int chosen = modes[which];
+                d.dismiss();
+                if (chosen == sortMode) return;
+                sortMode = chosen;
+                getSharedPreferences("mokuroku", MODE_PRIVATE).edit()
+                        .putInt("vocabSort", sortMode).apply();
+                updateSortButton();
+                applySort();
+            }
+        });
+    }
+
+    private void updateSortButton() {
+        if (sortButton == null) return;
+        final int[] modes = oneBook ? BOOK_MODES : ALL_MODES;
+        final String[] labels = oneBook ? BOOK_LABELS : ALL_LABELS;
+        int pos = positionOf(modes, sortMode);
+        if (pos < 0 || pos >= labels.length) pos = 0;
+        sortButton.setText(labels[pos]);
+        sortButton.setContentDescription("Sort: " + labels[pos]);
+    }
+
     /** Keeps the full list; the adapter shows only rows matching the search. */
     private void setAllEntries(List<Library.VocabEntry> list) {
         allEntries = new ArrayList<Library.VocabEntry>(list);
         applyFilter();
     }
 
+    private void chooseStateFilter() {
+        Ui.showStateFilterDialog(this, stateMask, stateExclude,
+                new Ui.StateFilterCallback() {
+            @Override public void onFilter(int mask, boolean exclude) {
+                stateMask = mask & 7;
+                stateExclude = stateMask != 0 && exclude;
+                getSharedPreferences("mokuroku", MODE_PRIVATE).edit()
+                        .putInt("vocab_state_mask", stateMask)
+                        .putBoolean("vocab_state_exclude", stateExclude).apply();
+                updateFilterUi();
+                applyFilter();
+            }
+        });
+    }
+
+    private void updateFilterUi() {
+        if (filterButton == null) return;
+        if (stateMask == 0) {
+            filterButton.setText("Filter");
+            filterButton.setTextColor(Ui.onSecondaryContainer(this));
+            filterButton.setBackground(Ui.rippleSurface(this,
+                    Ui.secondaryContainer(this), 20, false));
+            filterSummary.setText("All word states");
+        } else {
+            filterButton.setText("Filter · " + Integer.bitCount(stateMask));
+            filterButton.setTextColor(Ui.onPrimaryContainer(this));
+            filterButton.setBackground(Ui.rippleSurface(this,
+                    Ui.primaryContainer(this), 20, false));
+            filterSummary.setText(describeStateFilter());
+        }
+        filterButton.setContentDescription("Filter word states: " + describeStateFilter());
+    }
+
+    private String describeStateFilter() {
+        if (stateMask == 0) return "All word states";
+        String[] names = {"Unknown", "Young", "Mature"};
+        StringBuilder sb = new StringBuilder(stateExclude ? "Exclude: " : "Include: ");
+        boolean first = true;
+        for (int i = 0; i < names.length; i++) {
+            if ((stateMask & (1 << i)) == 0) continue;
+            if (!first) sb.append(", ");
+            sb.append(names[i]);
+            first = false;
+        }
+        return sb.toString();
+    }
+
+    private int stateOf(Map<String, Integer> known, String word) {
+        String w = KnownWords.normalize(word);
+        Integer cached = stateCache.get(w);
+        if (cached != null) return cached;
+        int st = KnownWords.stateFromMap(known, w);
+        stateCache.put(w, st);
+        return st;
+    }
+
     private void applyFilter() {
         String query = search.getText().toString().trim().toLowerCase(Locale.ROOT);
+        boolean hasQuery = !query.isEmpty();
+        boolean hasStateFilter = stateMask != 0;
+        Map<String, Integer> known = hasStateFilter ? KnownWords.effectiveMap(this) : null;
         entries.clear();
-        if (query.isEmpty()) {
-            entries.addAll(allEntries);
-        } else {
-            for (Library.VocabEntry e : allEntries) {
-                if (e.word != null && e.word.toLowerCase(Locale.ROOT).contains(query)) {
-                    entries.add(e);
-                }
+        for (Library.VocabEntry e : allEntries) {
+            if (hasQuery) {
+                if (e.word == null || !e.word.toLowerCase(Locale.ROOT).contains(query)) continue;
             }
+            if (hasStateFilter) {
+                int st = stateOf(known, e.word);
+                boolean selected = (stateMask & (1 << st)) != 0;
+                if (stateExclude == selected) continue;
+            }
+            entries.add(e);
         }
         adapter.notifyDataSetChanged();
         updateCount();
@@ -340,25 +457,10 @@ public class VocabActivity extends Activity {
     }
 
     private void updateCount() {
-        String label;
-        if (sortMode == SORT_JITEN_FREQ || sortMode == SORT_JITEN_FREQ_ASC) {
-            label = sortMode == SORT_JITEN_FREQ
-                    ? "Jiten rank (common → rare)" : "Jiten rank (rare → common)";
-        } else if (sortMode == SORT_CHRONO || sortMode == SORT_CHRONO_LAST) {
-            label = sortMode == SORT_CHRONO ? "first occurrence" : "last occurrence";
-        } else if (sortMode == SORT_WORD_ASC || sortMode == SORT_WORD_DESC) {
-            label = sortMode == SORT_WORD_ASC ? "word A → Z" : "word Z → A";
-        } else if (!oneBook) {
-            label = sortMode == SORT_BOOK_FREQ
-                    ? "frequency (high → low)" : "frequency (low → high)";
-        } else {
-            label = sortMode == SORT_BOOK_FREQ
-                    ? "book freq (high → low)" : "book freq (low → high)";
-        }
-        String shown = search.getText().toString().trim().isEmpty()
-                ? Ui.num(entries.size())
-                : Ui.num(entries.size()) + " of " + Ui.num(allEntries.size());
-        countLabel.setText(shown + " words  ·  " + label
-                + ". Tap to copy or look up a meaning.");
+        boolean filtered = stateMask != 0 || !search.getText().toString().trim().isEmpty();
+        String shown = filtered
+                ? Ui.num(entries.size()) + " of " + Ui.num(allEntries.size())
+                : Ui.num(entries.size());
+        countLabel.setText(shown + " words  ·  Tap for meaning");
     }
 }

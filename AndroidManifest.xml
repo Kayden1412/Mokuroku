@@ -12,7 +12,7 @@
 
     <application
         android:label="Mokuroku"
-        android:theme="@android:style/Theme.DeviceDefault.DayNight"
+        android:theme="@style/MokurokuTheme"
         android:icon="@android:drawable/sym_def_app_icon"
         android:allowBackup="true"
         android:largeHeap="true">

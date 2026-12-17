@@ -60,6 +60,7 @@ public class MainActivity extends Activity {
     private ListView list;
     private GridView grid;
     private FrameLayout holder;
+    private ImageButton addFab;
     private TextView emptyView;
     private ArrayAdapter<Library.BookInfo> listAdapter;
     private ArrayAdapter<Library.BookInfo> gridAdapter;
@@ -73,6 +74,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        Ui.applyWindowStyle(this);
         setTitle("Mokuroku");
         prefs = getSharedPreferences("mokuroku", MODE_PRIVATE);
         viewMode = prefs.getInt("view", Ui.MODE_LIST);
@@ -81,41 +83,17 @@ public class MainActivity extends Activity {
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(Ui.bg(this));
 
         libraryView = new LinearLayout(this);
         libraryView.setOrientation(LinearLayout.VERTICAL);
-        libraryView.setPadding(dp(20), dp(16), dp(20), dp(8));
 
-        info = Ui.label(this, "", 12, Ui.secondary(this), false);
-        libraryView.addView(info);
-
-        search = new EditText(this);
-        search.setHint("Search title");
-        search.setTextSize(14);
-        search.setSingleLine(true);
-        libraryView.addView(search);
-
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.addView(iconButton(R.drawable.ic_add, "Add EPUBs", new View.OnClickListener() {
-            @Override public void onClick(View v) { pick(); }
-        }));
         viewButton = iconButton(R.drawable.ic_view_list, "View", new View.OnClickListener() {
             @Override public void onClick(View v) { chooseView(); }
         });
-        bar.addView(viewButton);
         sortButton = iconButton(R.drawable.ic_sort, "Sort", new View.OnClickListener() {
             @Override public void onClick(View v) { chooseSort(); }
         });
-        bar.addView(sortButton);
-        bar.addView(iconButton(R.drawable.ic_vocab, "Vocabulary", new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                startActivity(new Intent(MainActivity.this, VocabActivity.class));
-            }
-        }));
-        bar.addView(iconButton(R.drawable.ic_reload, "Reload", new View.OnClickListener() {
-            @Override public void onClick(View v) { rebuild(); }
-        }));
         orderButton = iconButton(R.drawable.ic_down, "Sort descending",
                 new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -125,22 +103,58 @@ public class MainActivity extends Activity {
                 refresh();
             }
         });
-        bar.addView(orderButton);
-        libraryView.addView(bar);
+        ImageButton vocabBtn = iconButton(R.drawable.ic_vocab, "Vocabulary", new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                startActivity(new Intent(MainActivity.this, VocabActivity.class));
+            }
+        });
+        ImageButton reloadBtn = iconButton(R.drawable.ic_reload, "Reload", new View.OnClickListener() {
+            @Override public void onClick(View v) { rebuild(); }
+        });
+        LinearLayout topActions = new LinearLayout(this);
+        topActions.setOrientation(LinearLayout.HORIZONTAL);
+        topActions.setGravity(Gravity.CENTER_VERTICAL);
+        topActions.setPadding(dp(12), dp(6), dp(12), dp(2));
+        topActions.addView(viewButton);
+        topActions.addView(sortButton);
+        topActions.addView(orderButton);
+        topActions.addView(vocabBtn);
+        topActions.addView(reloadBtn);
+        libraryView.addView(topActions);
+
+        EditText[] searchRef = new EditText[1];
+        LinearLayout searchBar = Ui.searchBar(this, "Search title", searchRef);
+        search = searchRef[0];
+        LinearLayout.LayoutParams sblp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sblp.setMargins(dp(16), dp(4), dp(16), dp(6));
+        libraryView.addView(searchBar, sblp);
+
+        info = Ui.label(this, "", 12, Ui.secondary(this), false);
+        info.setPadding(dp(16), 0, dp(16), dp(6));
+        libraryView.addView(info);
 
         holder = new FrameLayout(this);
         holder.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         list = new ListView(this);
-        list.setDividerHeight(1);
+        list.setDivider(null);
+        list.setDividerHeight(dp(8));
+        list.setPadding(dp(12), dp(4), dp(12), dp(88));
+        list.setClipToPadding(false);
         grid = new GridView(this);
         grid.setNumColumns(2);
-        grid.setHorizontalSpacing(dp(6));
-        grid.setVerticalSpacing(dp(6));
-        grid.setPadding(dp(4), dp(4), dp(4), dp(4));
+        grid.setHorizontalSpacing(dp(12));
+        grid.setVerticalSpacing(dp(12));
+        grid.setPadding(dp(12), dp(4), dp(12), dp(88));
+        grid.setClipToPadding(false);
         grid.setGravity(Gravity.CENTER);
         holder.addView(list);
         holder.addView(grid);
+        addFab = Ui.fab(this, R.drawable.ic_add, "Add EPUBs", new View.OnClickListener() {
+            @Override public void onClick(View v) { pick(); }
+        });
+        holder.addView(addFab);
 
         emptyView = Ui.label(this,
                 "No books match. Add EPUBs or clear your search.", 14, Ui.faint(this), false);
@@ -158,7 +172,13 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         root.addView(storageView, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        root.addView(buildTabs());
+        root.addView(Ui.bottomNav(this,
+                new String[]{"Library", "Storage"},
+                new int[]{R.drawable.ic_view_list, R.drawable.ic_notes},
+                0,
+                new Ui.OnTabListener() {
+                    @Override public void onTab(int index) { showTab(index == 0); }
+                }));
 
         setContentView(root);
         showTab(true);
@@ -278,8 +298,6 @@ public class MainActivity extends Activity {
     private void showTab(boolean library) {
         libraryView.setVisibility(library ? View.VISIBLE : View.GONE);
         storageView.setVisibility(library ? View.GONE : View.VISIBLE);
-        libraryTab.setTextColor(library ? Ui.blue(this) : Ui.secondary(this));
-        storageTab.setTextColor(library ? Ui.secondary(this) : Ui.blue(this));
         if (!library) refreshStorage();
     }
 
@@ -290,25 +308,33 @@ public class MainActivity extends Activity {
         scroll.setFillViewport(true);
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(20), dp(16), dp(20), dp(16));
+        box.setPadding(dp(16), dp(12), dp(16), dp(16));
 
-        box.addView(Ui.label(this, "Storage", 18, Ui.primary(this), true));
+        box.addView(Ui.label(this, "Storage", 20, Ui.primary(this), true));
         storageSummary = Ui.label(this, "", 12, Ui.secondary(this), false);
-        box.addView(storageSummary);
+        storageSummary.setBackground(Ui.roundedShape(this, Ui.surfaceContainer(this), 14, true));
+        storageSummary.setPadding(dp(14), dp(12), dp(14), dp(12));
+        LinearLayout.LayoutParams sslp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sslp.setMargins(0, dp(8), 0, dp(10));
+        box.addView(storageSummary, sslp);
 
-        box.addView(smallButton("Export backup…", new View.OnClickListener() {
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.setMargins(0, dp(4), 0, dp(4));
+        box.addView(Ui.tonalButton(this, "Export backup…", new View.OnClickListener() {
             @Override public void onClick(View v) { exportBackup(); }
-        }));
-        box.addView(smallButton("Import backup…", new View.OnClickListener() {
+        }), blp);
+        box.addView(Ui.tonalButton(this, "Import backup…", new View.OnClickListener() {
             @Override public void onClick(View v) { confirmImportBackup(); }
-        }));
-        box.addView(smallButton("Configure Anki coverage…", new View.OnClickListener() {
+        }), blp);
+        box.addView(Ui.tonalButton(this, "Configure Anki coverage…", new View.OnClickListener() {
             @Override public void onClick(View v) { configureAnki(); }
-        }));
-        box.addView(smallButton("Sync Anki coverage", new View.OnClickListener() {
+        }), blp);
+        box.addView(Ui.tonalButton(this, "Sync Anki coverage", new View.OnClickListener() {
             @Override public void onClick(View v) { syncAnki(); }
-        }));
-        box.addView(smallButton("Delete all computed data",
+        }), blp);
+        box.addView(Ui.outlinedButton(this, "Delete all computed data",
                 new View.OnClickListener() {
             @Override public void onClick(View v) {
                 confirmDelete("Delete all computed data?",
@@ -322,8 +348,8 @@ public class MainActivity extends Activity {
                     }
                 });
             }
-        }));
-        box.addView(smallButton("Delete all copied EPUBs",
+        }), blp);
+        box.addView(Ui.outlinedButton(this, "Delete all copied EPUBs",
                 new View.OnClickListener() {
             @Override public void onClick(View v) {
                 confirmDelete("Delete all copied EPUBs?",
@@ -354,26 +380,16 @@ public class MainActivity extends Activity {
     }
 
     private Button smallButton(String label, View.OnClickListener listener) {
-        Button b = new Button(this);
-        b.setText(label);
-        b.setTextSize(12);
-        b.setAllCaps(false);
-        b.setTextColor(Ui.primary(this));
-        b.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        b.setOnClickListener(listener);
+        Button b = Ui.outlinedButton(this, label, listener);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, dp(3), 0, dp(3));
+        b.setLayoutParams(lp);
         return b;
     }
 
     private void confirmDelete(String title, String message, final Runnable action) {
-        new AlertDialog.Builder(this)
-                .setTitle(title)
-                .setMessage(message)
-                .setPositiveButton("Delete", new DialogInterface.OnClickListener() {
-                    @Override public void onClick(DialogInterface d, int which) { action.run(); }
-                })
-                .setNegativeButton("Cancel", null)
-                .show();
+        Ui.confirmDialog(this, title, message, "Delete", action);
     }
 
     private java.util.concurrent.atomic.AtomicInteger coverageWorkerId =
@@ -481,8 +497,7 @@ public class MainActivity extends Activity {
         HashSet<String> shown = new HashSet<String>();
         for (Library.BookInfo book : Library.books) {
             shown.add(book.fileName);
-            storageList.addView(storageRow(book));
-            storageList.addView(divider());
+            addStorageCard(storageRow(book));
         }
         if (files != null) {
             Arrays.sort(files, new Comparator<File>() {
@@ -493,16 +508,23 @@ public class MainActivity extends Activity {
             for (File f : files) {
                 if (!f.isFile() || !f.getName().toLowerCase().endsWith(".epub")) continue;
                 if (shown.contains(f.getName())) continue;
-                storageList.addView(epubRow(f));
-                storageList.addView(divider());
+                addStorageCard(epubRow(f));
             }
         }
+    }
+
+    private void addStorageCard(View card) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(10);
+        storageList.addView(card, lp);
     }
 
     private View storageRow(final Library.BookInfo book) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.VERTICAL);
-        row.setPadding(dp(8), dp(10), dp(8), dp(10));
+        row.setPadding(dp(14), dp(12), dp(14), dp(12));
+        row.setBackground(Ui.rippleSurface(this, Ui.surfaceContainer(this), 14, true));
         row.addView(Ui.label(this, book.title, 14, Ui.primary(this), true));
 
         File copy = new File(Library.booksDir(this), book.fileName);
@@ -513,6 +535,7 @@ public class MainActivity extends Activity {
 
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setPadding(0, dp(4), 0, 0);
         Button deleteData = smallButton("Delete data", new View.OnClickListener() {
             @Override public void onClick(View v) {
                 confirmDelete("Delete computed data?",
@@ -528,18 +551,20 @@ public class MainActivity extends Activity {
                 });
             }
         });
-        deleteData.setLayoutParams(new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        actions.addView(deleteData);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        dlp.setMargins(0, dp(2), dp(4), dp(2));
+        actions.addView(deleteData, dlp);
         if (copy.isFile()) {
             Button deleteEpub = smallButton("Delete EPUB", new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     deleteEpubFile(book.fileName);
                 }
             });
-            deleteEpub.setLayoutParams(new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            actions.addView(deleteEpub);
+            LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            elp.setMargins(dp(4), dp(2), 0, dp(2));
+            actions.addView(deleteEpub, elp);
         }
         row.addView(actions);
         return row;
@@ -548,16 +573,18 @@ public class MainActivity extends Activity {
     private View epubRow(final File file) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.VERTICAL);
-        row.setPadding(dp(8), dp(10), dp(8), dp(10));
+        row.setPadding(dp(14), dp(12), dp(14), dp(12));
+        row.setBackground(Ui.rippleSurface(this, Ui.surfaceContainer(this), 14, true));
         row.addView(Ui.label(this, file.getName(), 14, Ui.primary(this), true));
         row.addView(Ui.label(this, Ui.size(file.length())
                 + " copied EPUB  ·  no computed data", 11, Ui.secondary(this), false));
         Button deleteEpub = smallButton("Delete EPUB", new View.OnClickListener() {
             @Override public void onClick(View v) { deleteEpubFile(file.getName()); }
         });
-        deleteEpub.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        row.addView(deleteEpub);
+        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        elp.topMargin = dp(6);
+        row.addView(deleteEpub, elp);
         return row;
     }
 
@@ -613,43 +640,41 @@ public class MainActivity extends Activity {
         holder.removeAllViews();
         holder.addView(asGrid ? grid : list);
         holder.addView(emptyView);
+        if (addFab != null) {
+            holder.addView(addFab);
+            addFab.bringToFront();
+        }
         list.setEmptyView(emptyView);
         grid.setEmptyView(emptyView);
     }
 
     private void chooseView() {
-        new AlertDialog.Builder(this)
-                .setTitle("Display books as")
-                .setSingleChoiceItems(VIEW_NAMES, viewMode,
-                        new DialogInterface.OnClickListener() {
-                            @Override public void onClick(DialogInterface d, int which) {
-                                viewMode = which;
-                                prefs.edit().putInt("view", which).apply();
-                                d.dismiss();
-                                updateButtons();
-                                switchViews();
-                                refresh();
-                            }
-                        })
-                .show();
+        Ui.showChoiceDialog(this, "Display books as", VIEW_NAMES, viewMode,
+                new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        viewMode = which;
+                        prefs.edit().putInt("view", which).apply();
+                        d.dismiss();
+                        updateButtons();
+                        switchViews();
+                        refresh();
+                    }
+                });
     }
 
     private void chooseSort() {
-        new AlertDialog.Builder(this)
-                .setTitle("Sort books by")
-                .setSingleChoiceItems(SORT_NAMES, sortMode,
-                        new DialogInterface.OnClickListener() {
-                            @Override public void onClick(DialogInterface d, int which) {
-                                sortMode = which;
-                                sortDescending = which != 0;
-                                prefs.edit().putInt("sort", which)
-                                        .putBoolean("desc", sortDescending).apply();
-                                d.dismiss();
-                                updateButtons();
-                                refresh();
-                            }
-                        })
-                .show();
+        Ui.showChoiceDialog(this, "Sort books by", SORT_NAMES, sortMode,
+                new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        sortMode = which;
+                        sortDescending = which != 0;
+                        prefs.edit().putInt("sort", which)
+                                .putBoolean("desc", sortDescending).apply();
+                        d.dismiss();
+                        updateButtons();
+                        refresh();
+                    }
+                });
     }
 
     // Ignore whitespace, unify full/half-width characters, and treat hiragana and

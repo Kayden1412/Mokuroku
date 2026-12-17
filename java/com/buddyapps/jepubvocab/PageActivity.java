@@ -28,12 +28,17 @@ public class PageActivity extends Activity {
         final Library.PageInfo page = book.pages.get(pageIndex);
         setTitle(book.title + " · page " + Ui.num(page.number));
 
+        Ui.applyWindowStyle(this);
         ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(Ui.bg(this));
         final LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(20, 16, 20, 40);
+        root.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 32));
         scroll.addView(root);
         setContentView(scroll);
+
+        root.addView(Ui.topBar(this, "Page " + Ui.num(page.number) + " of "
+                + Ui.num(book.pages.size()), true));
 
         LinearLayout nav = new LinearLayout(this);
         nav.setOrientation(LinearLayout.HORIZONTAL);

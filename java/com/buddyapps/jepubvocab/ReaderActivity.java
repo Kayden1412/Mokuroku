@@ -37,7 +37,10 @@ public class ReaderActivity extends Activity {
                 Library.PageInfo page = getItem(position);
                 LinearLayout row = new LinearLayout(ReaderActivity.this);
                 row.setOrientation(LinearLayout.VERTICAL);
-                row.setPadding(16, 12, 16, 12);
+                row.setPadding(Ui.dp(ReaderActivity.this, 14), Ui.dp(ReaderActivity.this, 12),
+                        Ui.dp(ReaderActivity.this, 14), Ui.dp(ReaderActivity.this, 12));
+                row.setBackground(Ui.rippleSurface(ReaderActivity.this,
+                        Ui.surfaceContainer(ReaderActivity.this), 14, true));
                 row.addView(Ui.label(ReaderActivity.this, "Page " + Ui.num(page.number),
                         15, Ui.primary(ReaderActivity.this), true));
                 row.addView(Ui.label(ReaderActivity.this, page.preview(),
