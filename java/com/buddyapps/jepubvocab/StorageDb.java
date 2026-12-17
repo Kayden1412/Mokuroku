@@ -9,6 +9,7 @@ import android.database.sqlite.SQLiteOpenHelper;
 import java.io.File;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.util.ArrayList;
@@ -322,13 +323,86 @@ final class StorageDb extends SQLiteOpenHelper {
         return o instanceof Library.BookMeta ? ((Library.BookMeta) o).toBook() : null;
     }
 
+    private static final int PROFILE_MAGIC = 0x4D4B5035; // "MKP5"
+
     private static byte[] serializeProfile(Library.BookProfile profile) {
-        return objectBytes(profile);
+        if (profile == null) return null;
+        try {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(4096);
+            java.io.DataOutputStream out = new java.io.DataOutputStream(baos);
+            out.writeInt(PROFILE_MAGIC);
+            writeCountMap(out, profile.simVocab);
+            writeCountMap(out, profile.grams);
+            int simCount = profile.similar == null ? 0 : profile.similar.size();
+            out.writeInt(simCount);
+            if (profile.similar != null) {
+                for (Library.SimilarInfo s : profile.similar) {
+                    out.writeInt(s.bookIndex);
+                    out.writeDouble(s.score);
+                    int shCount = s.shared == null ? 0 : s.shared.size();
+                    out.writeInt(shCount);
+                    if (s.shared != null) {
+                        for (String w : s.shared) out.writeUTF(w == null ? "" : w);
+                    }
+                }
+            }
+            out.flush();
+            return baos.toByteArray();
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private static void writeCountMap(java.io.DataOutputStream out,
+                                      Map<String, Integer> map) throws IOException {
+        int size = map == null ? 0 : map.size();
+        out.writeInt(size);
+        if (map != null) {
+            for (Map.Entry<String, Integer> e : map.entrySet()) {
+                out.writeUTF(e.getKey());
+                out.writeInt(e.getValue());
+            }
+        }
+    }
+
+    private static HashMap<String, Integer> readCountMap(
+            java.io.DataInputStream in) throws IOException {
+        int size = in.readInt();
+        HashMap<String, Integer> map = new HashMap<String, Integer>(
+                Math.max(16, (int) (size / 0.75f) + 1));
+        for (int i = 0; i < size; i++) {
+            String k = in.readUTF();
+            int v = in.readInt();
+            map.put(k, v);
+        }
+        return map;
     }
 
     private static Library.BookProfile deserializeProfile(byte[] data) {
-        Object o = readObject(data);
-        return o instanceof Library.BookProfile ? (Library.BookProfile) o : null;
+        if (data == null || data.length < 4) return null;
+        try {
+            java.io.DataInputStream in = new java.io.DataInputStream(
+                    new ByteArrayInputStream(data));
+            if (in.readInt() != PROFILE_MAGIC) return null;
+            Library.BookProfile p = new Library.BookProfile();
+            p.simVocab = readCountMap(in);
+            p.grams = readCountMap(in);
+            int simCount = in.readInt();
+            p.similar = new ArrayList<Library.SimilarInfo>(simCount);
+            for (int i = 0; i < simCount; i++) {
+                int bookIndex = in.readInt();
+                double score = in.readDouble();
+                int shCount = in.readInt();
+                ArrayList<String> shared = new ArrayList<String>(shCount);
+                for (int j = 0; j < shCount; j++) {
+                    shared.add(in.readUTF());
+                }
+                p.similar.add(new Library.SimilarInfo(bookIndex, score, shared));
+            }
+            return p;
+        } catch (IOException e) {
+            return null;
+        }
     }
 
     private static Library.BookInfo deserialize(byte[] data) {

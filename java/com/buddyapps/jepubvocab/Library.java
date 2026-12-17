@@ -50,7 +50,7 @@ public final class Library {
     static final int CACHE_VERSION = 9;
     // Stored similarity shortlists are scored by matchScore(); bump when that
     // formula changes so existing libraries are re-ranked once after an update.
-    private static final int PROFILE_VERSION = 4;
+    private static final int PROFILE_VERSION = 5;
     private static final long serialVersionUID = 1L;
 
     private static StorageDb db;
@@ -792,10 +792,8 @@ public final class Library {
         double[] v = new double[EmbedVec.DIM];
         if (simVocab == null || !EmbedVec.isLoaded()) return v;
         for (Map.Entry<String, Integer> e : simVocab.entrySet()) {
-            byte[] vec = EmbedVec.get(e.getKey());
-            if (vec == null) continue;
             double w = wordWeight(e.getKey(), e.getValue());
-            for (int d = 0; d < EmbedVec.DIM; d++) v[d] += w * vec[d];
+            EmbedVec.accumulateInto(e.getKey(), w, v);
         }
         double norm = 0.0;
         for (double x : v) norm += x * x;
@@ -885,6 +883,18 @@ public final class Library {
         rebuildProfiles(c);
     }
 
+    // Dense term IDs and CSR inverted-index postings for fast similarity scoring.
+    private static HashMap<String, Integer> wordTermIds = new HashMap<String, Integer>();
+    private static HashMap<String, Integer> gramTermIds = new HashMap<String, Integer>();
+    private static double[] wordBaseWeight = new double[0]; // idf * JitenRank.weight
+    private static double[] gramIdf = new double[0];
+    private static int[] wordPostOffset = new int[0];
+    private static int[] wordPostBook = new int[0];
+    private static double[] wordPostWeight = new double[0];
+    private static int[] gramPostOffset = new int[0];
+    private static int[] gramPostBook = new int[0];
+    private static double[] gramPostWeight = new double[0];
+
     private static void prepareProfileStats() {
         profileWordDf = new HashMap<String, Integer>();
         profileGramDf = new HashMap<String, Integer>();
@@ -895,21 +905,85 @@ public final class Library {
             for (String g : p.grams.keySet()) increment(profileGramDf, g);
             for (String w : p.simVocab.keySet()) increment(profileWordDf, w);
         }
+
+        int vw = profileWordDf.size();
+        wordTermIds = new HashMap<String, Integer>(Math.max(16, (int) (vw / 0.75f) + 1));
+        wordBaseWeight = new double[vw];
+        wordPostOffset = new int[vw + 1];
+        int tid = 0;
+        int totalWordPostings = 0;
+        for (Map.Entry<String, Integer> e : profileWordDf.entrySet()) {
+            String w = e.getKey();
+            int df = e.getValue();
+            wordTermIds.put(w, tid);
+            double idf = Math.log((n + 1.0) / (df + 1.0)) + 1.0;
+            wordBaseWeight[tid] = idf * JitenRank.weight(w);
+            wordPostOffset[tid] = totalWordPostings;
+            totalWordPostings += df;
+            tid++;
+        }
+        wordPostOffset[vw] = totalWordPostings;
+        wordPostBook = new int[totalWordPostings];
+        wordPostWeight = new double[totalWordPostings];
+        int[] wordCursor = Arrays.copyOf(wordPostOffset, vw);
+
+        int vg = profileGramDf.size();
+        gramTermIds = new HashMap<String, Integer>(Math.max(16, (int) (vg / 0.75f) + 1));
+        gramIdf = new double[vg];
+        gramPostOffset = new int[vg + 1];
+        int gid = 0;
+        int totalGramPostings = 0;
+        for (Map.Entry<String, Integer> e : profileGramDf.entrySet()) {
+            String g = e.getKey();
+            int df = e.getValue();
+            gramTermIds.put(g, gid);
+            gramIdf[gid] = Math.log((n + 1.0) / (df + 1.0)) + 1.0;
+            gramPostOffset[gid] = totalGramPostings;
+            totalGramPostings += df;
+            gid++;
+        }
+        gramPostOffset[vg] = totalGramPostings;
+        gramPostBook = new int[totalGramPostings];
+        gramPostWeight = new double[totalGramPostings];
+        int[] gramCursor = Arrays.copyOf(gramPostOffset, vg);
+
         profileWordNorm = new double[n];
         profileGramNorm = new double[n];
         profileEmbed = new double[n][EmbedVec.DIM];
+        boolean hasEmbed = EmbedVec.isLoaded();
         for (int i = 0; i < n; i++) {
             BookProfile p = profiles.get(i);
             if (p == null) continue;
+            double[] embed = profileEmbed[i];
             for (Map.Entry<String, Integer> e : p.simVocab.entrySet()) {
-                double w = wordWeight(e.getKey(), e.getValue());
+                Integer idObj = wordTermIds.get(e.getKey());
+                if (idObj == null) continue;
+                int id = idObj;
+                double w = tf(e.getValue()) * wordBaseWeight[id];
                 profileWordNorm[i] += w * w;
+                int pos = wordCursor[id]++;
+                wordPostBook[pos] = i;
+                wordPostWeight[pos] = w;
+                if (hasEmbed) EmbedVec.accumulateInto(e.getKey(), w, embed);
+            }
+            if (hasEmbed) {
+                double norm = 0.0;
+                for (double x : embed) norm += x * x;
+                if (norm > 0) {
+                    double inv = 1.0 / Math.sqrt(norm);
+                    for (int d = 0; d < EmbedVec.DIM; d++) embed[d] *= inv;
+                }
             }
             for (Map.Entry<String, Integer> e : p.grams.entrySet()) {
-                double w = weight(e.getKey(), e.getValue());
+                Integer idObj = gramTermIds.get(e.getKey());
+                if (idObj == null) continue;
+                int id = idObj;
+                double w = tf(e.getValue()) * gramIdf[id];
                 profileGramNorm[i] += w * w;
+                int pos = gramCursor[id]++;
+                gramPostBook[pos] = i;
+                gramPostWeight[pos] = w;
             }
-            profileEmbed[i] = embeddingVector(p.simVocab);
         }
     }
 
@@ -921,10 +995,24 @@ public final class Library {
     private static synchronized void rebuildProfiles(Context c) {
         ensureDb(c);
         ensureDictionaries(c);
+        int n = books.size();
+        List<BookProfile> existing = profiles;
+        if ((existing == null || existing.isEmpty()) && profileVersionOk(c)) {
+            existing = db.loadProfiles();
+        }
         HashMap<String, String> lemmaCache = new HashMap<String, String>();
-        ArrayList<BookProfile> built = new ArrayList<BookProfile>(books.size());
-        for (int i = 0; i < books.size(); i++) {
-            BookInfo full = db.loadBook(books.get(i).fileName);
+        ArrayList<BookProfile> built = new ArrayList<BookProfile>(n);
+        for (int i = 0; i < n; i++) {
+            BookProfile prev = existing != null && i < existing.size() ? existing.get(i) : null;
+            if (prev != null && prev.simVocab != null && !prev.simVocab.isEmpty()) {
+                BookProfile reused = new BookProfile();
+                reused.simVocab = prev.simVocab;
+                reused.grams = prev.grams != null ? prev.grams : new HashMap<String, Integer>();
+                built.add(reused);
+                continue;
+            }
+            BookInfo info = books.get(i);
+            BookInfo full = info.loaded ? info : db.loadBook(info.fileName);
             BookProfile p = new BookProfile();
             if (full != null) {
                 p.simVocab = toSimilarityVocab(full.vocabMap, lemmaCache);
@@ -935,13 +1023,60 @@ public final class Library {
         profiles = built;
         prepareProfileStats();
 
-        int n = books.size();
         double[][] matrix = new double[n][n];
+        double[] wordDot = new double[n];
+        int[] shared = new int[n];
+        double[] gramDot = new double[n];
+        boolean hasEmbed = EmbedVec.isLoaded();
         for (int i = 0; i < n; i++) {
             BookProfile a = profiles.get(i);
+            Arrays.fill(wordDot, i + 1, n, 0.0);
+            Arrays.fill(shared, i + 1, n, 0);
+            Arrays.fill(gramDot, i + 1, n, 0.0);
+            for (Map.Entry<String, Integer> e : a.simVocab.entrySet()) {
+                Integer tidObj = wordTermIds.get(e.getKey());
+                if (tidObj == null) continue;
+                int tid = tidObj;
+                double wi = tf(e.getValue()) * wordBaseWeight[tid];
+                int end = wordPostOffset[tid + 1];
+                for (int pos = wordPostOffset[tid]; pos < end; pos++) {
+                    int j = wordPostBook[pos];
+                    if (j > i) {
+                        wordDot[j] += wi * wordPostWeight[pos];
+                        shared[j]++;
+                    }
+                }
+            }
+            for (Map.Entry<String, Integer> e : a.grams.entrySet()) {
+                Integer gidObj = gramTermIds.get(e.getKey());
+                if (gidObj == null) continue;
+                int gid = gidObj;
+                double gi = tf(e.getValue()) * gramIdf[gid];
+                int end = gramPostOffset[gid + 1];
+                for (int pos = gramPostOffset[gid]; pos < end; pos++) {
+                    int j = gramPostBook[pos];
+                    if (j > i) {
+                        gramDot[j] += gi * gramPostWeight[pos];
+                    }
+                }
+            }
             double[] embedA = profileEmbed[i];
+            double wordNormA = profileWordNorm[i];
+            double gramNormA = profileGramNorm[i];
             for (int j = i + 1; j < n; j++) {
-                double score = matchScore(a.simVocab, a.grams, j, embedA);
+                double wordCos = cosine(wordDot[j], wordNormA, profileWordNorm[j]);
+                if (shared[j] < 3) wordCos *= shared[j] / 3.0;
+                double gramCos = cosine(gramDot[j], gramNormA, profileGramNorm[j]);
+                double score;
+                if (!hasEmbed || embedA.length != EmbedVec.DIM
+                        || profileEmbed[j].length != EmbedVec.DIM) {
+                    score = (2.0 * wordCos + gramCos) / 3.0;
+                } else {
+                    double embedDot = 0.0;
+                    double[] embedB = profileEmbed[j];
+                    for (int d = 0; d < EmbedVec.DIM; d++) embedDot += embedA[d] * embedB[d];
+                    score = 0.50 * wordCos + 0.25 * cosine(embedDot, 1.0, 1.0) + 0.25 * gramCos;
+                }
                 matrix[i][j] = score;
                 matrix[j][i] = score;
             }
@@ -1001,10 +1136,63 @@ public final class Library {
         ensureDictionaries(c);
         Map<String, Integer> pageSim = toSimilarityVocab(page.vocab, null);
         double[] pageEmbed = embeddingVector(pageSim);
-        ArrayList<SimilarInfo> out = new ArrayList<SimilarInfo>();
-        for (int i = 0; i < books.size(); i++) {
+        int n = books.size();
+        double[] wordDot = new double[n];
+        int[] shared = new int[n];
+        double[] gramDot = new double[n];
+        double wordNorm = 0.0;
+        for (Map.Entry<String, Integer> e : pageSim.entrySet()) {
+            Integer tidObj = wordTermIds.get(e.getKey());
+            double w;
+            if (tidObj != null) {
+                int tid = tidObj;
+                w = tf(e.getValue()) * wordBaseWeight[tid];
+                int end = wordPostOffset[tid + 1];
+                for (int pos = wordPostOffset[tid]; pos < end; pos++) {
+                    int j = wordPostBook[pos];
+                    wordDot[j] += w * wordPostWeight[pos];
+                    shared[j]++;
+                }
+            } else {
+                w = wordWeight(e.getKey(), e.getValue());
+            }
+            wordNorm += w * w;
+        }
+        double gramNorm = 0.0;
+        for (Map.Entry<String, Integer> e : page.grams.entrySet()) {
+            Integer gidObj = gramTermIds.get(e.getKey());
+            double g;
+            if (gidObj != null) {
+                int gid = gidObj;
+                g = tf(e.getValue()) * gramIdf[gid];
+                int end = gramPostOffset[gid + 1];
+                for (int pos = gramPostOffset[gid]; pos < end; pos++) {
+                    int j = gramPostBook[pos];
+                    gramDot[j] += g * gramPostWeight[pos];
+                }
+            } else {
+                g = weight(e.getKey(), e.getValue());
+            }
+            gramNorm += g * g;
+        }
+        boolean hasEmbed = EmbedVec.isLoaded() && pageEmbed != null
+                && pageEmbed.length == EmbedVec.DIM;
+        ArrayList<SimilarInfo> out = new ArrayList<SimilarInfo>(Math.max(0, n - 1));
+        for (int i = 0; i < n; i++) {
             if (i == source.index) continue;
-            double score = matchScore(pageSim, page.grams, i, pageEmbed);
+            double wordCos = cosine(wordDot[i], wordNorm, profileWordNorm[i]);
+            if (shared[i] < 3) wordCos *= shared[i] / 3.0;
+            double gramCos = cosine(gramDot[i], gramNorm, profileGramNorm[i]);
+            double score;
+            if (!hasEmbed || i >= profileEmbed.length
+                    || profileEmbed[i].length != EmbedVec.DIM) {
+                score = (2.0 * wordCos + gramCos) / 3.0;
+            } else {
+                double embedDot = 0.0;
+                double[] embedB = profileEmbed[i];
+                for (int d = 0; d < EmbedVec.DIM; d++) embedDot += pageEmbed[d] * embedB[d];
+                score = 0.50 * wordCos + 0.25 * cosine(embedDot, 1.0, 1.0) + 0.25 * gramCos;
+            }
             out.add(new SimilarInfo(i, score, null));
         }
         Collections.sort(out);
@@ -1016,25 +1204,46 @@ public final class Library {
     }
 
     private static List<String> sharedWords(Map<String, Integer> a, Map<String, Integer> b) {
-        ArrayList<String> common = new ArrayList<String>();
-        ArrayList<String> sorted = new ArrayList<String>(a.keySet());
-        final Map<String, Integer> aa = a;
-        Collections.sort(sorted, new Comparator<String>() {
-            @Override public int compare(String x, String y) {
-                int c = Integer.compare(JitenRank.rank(y), JitenRank.rank(x));
-                if (c != 0) return c;
-                c = aa.get(y).compareTo(aa.get(x));
-                return c != 0 ? c : x.compareTo(y);
+        final int LIMIT = 5;
+        String[] bestWords = new String[LIMIT];
+        int[] bestRanks = new int[LIMIT];
+        int[] bestCounts = new int[LIMIT];
+        int size = 0;
+
+        for (Map.Entry<String, Integer> e : a.entrySet()) {
+            int countA = e.getValue();
+            if (countA < 2) continue;
+            String w = e.getKey();
+            Integer countB = b.get(w);
+            if (countB == null || countB < 2) continue;
+            int rank = JitenRank.rank(w);
+            if (rank <= 100) continue;
+
+            int pos = size;
+            while (pos > 0) {
+                int rCmp = Integer.compare(rank, bestRanks[pos - 1]);
+                if (rCmp < 0) break;
+                if (rCmp == 0) {
+                    int cCmp = Integer.compare(countA, bestCounts[pos - 1]);
+                    if (cCmp < 0) break;
+                    if (cCmp == 0 && w.compareTo(bestWords[pos - 1]) >= 0) break;
+                }
+                if (pos < LIMIT) {
+                    bestWords[pos] = bestWords[pos - 1];
+                    bestRanks[pos] = bestRanks[pos - 1];
+                    bestCounts[pos] = bestCounts[pos - 1];
+                }
+                pos--;
             }
-        });
-        for (String w : sorted) {
-            if (aa.get(w) < 2 || JitenRank.rank(w) <= 100) continue;
-            Integer n = b.get(w);
-            if (n != null && n >= 2) {
-                common.add(w);
-                if (common.size() >= 5) break;
+            if (pos < LIMIT) {
+                bestWords[pos] = w;
+                bestRanks[pos] = rank;
+                bestCounts[pos] = countA;
+                if (size < LIMIT) size++;
             }
         }
+        ArrayList<String> common = new ArrayList<String>(size);
+        for (int i = 0; i < size; i++) common.add(bestWords[i]);
         return common;
     }
 
