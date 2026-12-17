@@ -23,7 +23,7 @@ final class Anki {
     private static final Uri NOTES_V2 = Uri.parse("content://" + AUTHORITY + "/notes_v2");
     private static final Uri CARDS = Uri.parse("content://" + AUTHORITY + "/cards");
 
-    private static final int NOTE_BATCH = 500;
+    private static final int NOTE_BATCH = 2500;
     private static final Pattern RE_BRACKET = Pattern.compile("\\[[^\\]]*\\]");
     private static final Pattern RE_PAREN_FULL = Pattern.compile("（[^）]*）");
     private static final Pattern RE_PAREN_HALF = Pattern.compile("\\([^)]*\\)");
@@ -209,8 +209,9 @@ final class Anki {
             return out;
         }
         noteRows = 0; modelIds = ""; lastError = ""; cardTrace = "";
-        HashSet<Long> deckSet = expandDecks(c, cfg);
-        HashMap<Long, Integer> noteState = loadNoteStates(c, deckSet);
+        List<Deck> allDecks = decks(c);
+        HashSet<Long> deckSet = expandDecks(cfg, allDecks);
+        HashMap<Long, Integer> noteState = loadNoteStates(c, deckSet, allDecks);
         String cardInfo = "decks=" + deckSet.size() + " cardsSeen=" + cardRows
                 + " didFirst=" + didFirst + " notesKnown=" + noteState.size();
         if (noteState.isEmpty()) {
@@ -223,7 +224,13 @@ final class Anki {
         boolean ok = true;
         for (int i = 0; i < noteIds.size(); i += NOTE_BATCH) {
             int end = Math.min(noteIds.size(), i + NOTE_BATCH);
-            if (!queryNotes(c, inClause("_id", end - i), longArgs(noteIds, i, end), noteState, cfg, out)) {
+            StringBuilder sel = new StringBuilder("_id IN (");
+            for (int j = i; j < end; j++) {
+                if (j > i) sel.append(',');
+                sel.append(noteIds.get(j).longValue());
+            }
+            sel.append(')');
+            if (!queryNotes(c, sel.toString(), null, noteState, cfg, out)) {
                 ok = false;
                 break;
             }
@@ -241,10 +248,9 @@ final class Anki {
         return out;
     }
 
-    private static HashSet<Long> expandDecks(Context c, Config cfg) {
+    private static HashSet<Long> expandDecks(Config cfg, List<Deck> all) {
         HashSet<Long> deckSet = new HashSet<Long>(cfg.deckIds);
         if (cfg.deckNames.isEmpty()) return deckSet;
-        List<Deck> all = decks(c);
         for (String name : cfg.deckNames) {
             if (name == null || name.isEmpty()) continue;
             String prefix = name + "::";
@@ -308,22 +314,43 @@ final class Anki {
         }
     }
 
-    private static HashMap<Long, Integer> loadNoteStates(Context c, HashSet<Long> deckSet) {
+    private static HashMap<Long, Integer> loadNoteStates(Context c, HashSet<Long> deckSet, List<Deck> allDecks) {
         HashMap<Long, Integer> out = new HashMap<Long, Integer>();
         cardRows = 0; didFirst = -1;
         if (deckSet == null || deckSet.isEmpty()) return out;
         // The cards endpoint takes an Anki *search* string, not SQL, so ask per
         // deck with `deck:"name"` instead of scanning the whole collection.
         String[] proj = new String[]{"note_id", "deck_id", "type", "queue", "interval"};
+        HashSet<String> selectedNames = new HashSet<String>();
+        for (Deck d : allDecks) {
+            if (deckSet.contains(d.id) && !d.name.isEmpty()) selectedNames.add(d.name);
+        }
         ArrayList<String> names = new ArrayList<String>();
-        for (Deck d : decks(c)) {
-            if (deckSet.contains(d.id) && !d.name.isEmpty()) names.add(d.name);
+        for (String name : selectedNames) {
+            boolean hasSelectedAncestor = false;
+            int idx = name.indexOf("::");
+            while (idx > 0) {
+                if (selectedNames.contains(name.substring(0, idx))) {
+                    hasSelectedAncestor = true;
+                    break;
+                }
+                idx = name.indexOf("::", idx + 2);
+            }
+            if (!hasSelectedAncestor) names.add(name);
         }
         StringBuilder tr = new StringBuilder();
         for (String name : names) {
-            Cursor cur = queryCards(c, proj, deckSearch(name), null);
+            Cursor cur = queryCards(c, proj, deckSearch(name, true), null);
             tr.append(' ').append(name).append('=').append(desc(cur));
             readCards(cur, deckSet, out);
+        }
+        if (out.isEmpty()) {
+            tr.setLength(0);
+            for (String name : names) {
+                Cursor cur = queryCards(c, proj, deckSearch(name, false), null);
+                tr.append(' ').append(name).append('=').append(desc(cur));
+                readCards(cur, deckSet, out);
+            }
         }
         cardTrace = tr.toString();
         if (out.isEmpty()) {
@@ -336,8 +363,9 @@ final class Anki {
         return out;
     }
 
-    private static String deckSearch(String name) {
-        return "deck:\"" + name.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+    private static String deckSearch(String name, boolean activeOnly) {
+        String q = "deck:\"" + name.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+        return activeOnly ? q + " -is:new -is:suspended -is:buried" : q;
     }
 
     private static void readCards(Cursor cur, HashSet<Long> deckSet, HashMap<Long, Integer> out) {
@@ -447,10 +475,10 @@ final class Anki {
         String s = stripHtml(raw);
         // Drop readings or notes written in parentheses/brackets, so
         // "食べる（たべる）" and "食[た]べる" both become 食べる.
-        s = RE_BRACKET.matcher(s).replaceAll("");
-        s = RE_PAREN_FULL.matcher(s).replaceAll("");
-        s = RE_PAREN_HALF.matcher(s).replaceAll("");
-        s = RE_CURLY.matcher(s).replaceAll("");
+        if (s.indexOf('[') >= 0) s = RE_BRACKET.matcher(s).replaceAll("");
+        if (s.indexOf('（') >= 0) s = RE_PAREN_FULL.matcher(s).replaceAll("");
+        if (s.indexOf('(') >= 0) s = RE_PAREN_HALF.matcher(s).replaceAll("");
+        if (s.indexOf('【') >= 0) s = RE_CURLY.matcher(s).replaceAll("");
         for (String part : RE_SPLIT.split(s)) {
             String w = normalizeWord(part);
             if (!w.isEmpty()) out.add(w);
@@ -476,7 +504,8 @@ final class Anki {
     }
 
     private static String stripHtml(String s) {
-        if (s == null) return "";
+        if (s == null || s.isEmpty()) return "";
+        if (s.indexOf('<') < 0 && s.indexOf('&') < 0) return s;
         String t = RE_SCRIPT_STYLE.matcher(s).replaceAll(" ");
         t = RE_BR.matcher(t).replaceAll(" ");
         t = RE_TAG.matcher(t).replaceAll(" ");
