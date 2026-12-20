@@ -36,7 +36,7 @@ final class StorageDb extends SQLiteOpenHelper {
     private static final String PROFILES = "profiles";
     private static final String DB_NAME = "mokuroku.db";
     // Bump together with Library.CACHE_VERSION when the stored format changes.
-    private static final int DB_VERSION = 22;
+    private static final int DB_VERSION = 23;
     private static final int CHUNK_BYTES = 256 * 1024;
     private static final String KNOWN_OVERRIDES = "known_overrides";
     private static final String ANKI_KNOWN = "anki_known";
@@ -151,13 +151,13 @@ final class StorageDb extends SQLiteOpenHelper {
         if (oldVersion < 21) {
             createCoverageIndex(db);
         }
-        if (oldVersion < 22) {
-            backfillDifficulty(db);
+        if (oldVersion < 23) {
+            backfillDifficulty(db, true);
         }
     }
 
     /** Computes and stores the objective difficulty rating for existing books. */
-    private void backfillDifficulty(SQLiteDatabase db) {
+    private void backfillDifficulty(SQLiteDatabase db, boolean forceRecompute) {
         Library.ensureDictionaries(appContext);
         ArrayList<Long> ids = new ArrayList<Long>();
         Cursor c = db.query(BOOKS, new String[]{"_id"}, null, null, null, null, "_id");
@@ -173,13 +173,21 @@ final class StorageDb extends SQLiteOpenHelper {
             // deserialize() rebuilds derived data and keeps any MKB2 difficulty.
             Library.BookInfo book = deserialize(raw);
             if (book == null) continue;
-            if (book.difficulty < 0f) {
+            if (forceRecompute || book.difficulty < 0f) {
                 book.difficulty = Library.computeDifficulty(book);
             }
             byte[] meta = serializeMeta(book);
             if (meta == null) continue;
+            byte[] data = null;
+            if (forceRecompute) {
+                data = serialize(book);
+                if (data == null) continue;
+                db.delete(CHUNKS, "book_id=?", new String[]{String.valueOf(id)});
+                writeChunks(db, id, data);
+            }
             ContentValues cv = new ContentValues();
             cv.put("meta", meta);
+            if (data != null) cv.put("size", data.length);
             db.update(BOOKS, cv, "_id=?", new String[]{String.valueOf(id)});
         }
     }

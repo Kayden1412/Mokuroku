@@ -517,7 +517,7 @@ public final class Library {
             if ((full.cover == null || full.cover.length == 0) && meta.cover != null) {
                 full.cover = meta.cover;
             }
-            if (full.difficulty < 0f && meta.difficulty >= 0f) {
+            if (meta.difficulty >= 0f) {
                 full.difficulty = meta.difficulty;
             }
             books.set(index, full);
@@ -2054,9 +2054,16 @@ public final class Library {
         double narrationScore = clamp01((70.0 - book.dialoguePercent) / (70.0 - 10.0));
         double kanjiRatio = (double) kanji / nonSpace;
         double kanjiScore = clamp01((kanjiRatio - 0.10) / (0.40 - 0.10));
+        double effectiveChars = book.charCount > 0 ? book.charCount : nonSpace;
+        double lengthScore = clamp01(
+                (Math.log(effectiveChars) - Math.log(5000.0))
+                        / (Math.log(250000.0) - Math.log(5000.0)));
 
-        double raw = 0.45 * vocabScore + 0.20 * sentScore
-                + 0.15 * narrationScore + 0.20 * kanjiScore;
+        double raw = 0.40 * vocabScore
+                + 0.18 * sentScore
+                + 0.12 * narrationScore
+                + 0.20 * kanjiScore
+                + 0.10 * lengthScore;
         double scaled = raw * 5.0;
         if (scaled < 0.0) scaled = 0.0;
         if (scaled > 5.0) scaled = 5.0;
