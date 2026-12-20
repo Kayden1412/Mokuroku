@@ -20,9 +20,11 @@ public class ReaderActivity extends Activity {
         Library.ensureBookLoaded(this, bookIndex);
         final Library.BookInfo book = Library.books.get(bookIndex);
         setTitle(book.title + " · pages");
+        Ui.applyWindowStyle(this);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(Ui.bg(this));
         root.setPadding(16, 16, 16, 8);
         root.addView(Ui.label(this, Ui.num(book.pages.size()) + " pages. Tap a page to read it, "
                 + "see its vocabulary and find books with similar content.",
@@ -54,6 +56,7 @@ public class ReaderActivity extends Activity {
             }
         });
         root.addView(list);
+        Ui.applySystemBarInsets(root);
         setContentView(root);
     }
 }

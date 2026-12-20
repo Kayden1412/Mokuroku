@@ -150,7 +150,12 @@ public final class Library {
                 ArrayList<BookInfo> full = new ArrayList<BookInfo>(stored.size());
                 for (BookInfo m : stored) {
                     BookInfo b = db.loadBook(m.fileName);
-                    if (b != null) full.add(b);
+                    if (b != null) {
+                        if (b.difficulty < 0f && m.difficulty >= 0f) {
+                            b.difficulty = m.difficulty;
+                        }
+                        full.add(b);
+                    }
                 }
                 if (!full.isEmpty()) db.saveBooks(full);
                 markPacked(c);
@@ -284,7 +289,11 @@ public final class Library {
                     Object o = in.readObject();
                     if (o instanceof List) {
                         for (Object x : (List<?>) o) {
-                            if (x instanceof BookInfo) books.add((BookInfo) x);
+                            if (x instanceof BookInfo) {
+                                BookInfo b = (BookInfo) x;
+                                b.difficulty = computeDifficulty(b);
+                                books.add(b);
+                            }
                         }
                     }
                 } finally {
@@ -507,6 +516,9 @@ public final class Library {
                     ? meta.vocabCount : full.vocab.size();
             if ((full.cover == null || full.cover.length == 0) && meta.cover != null) {
                 full.cover = meta.cover;
+            }
+            if (full.difficulty < 0f && meta.difficulty >= 0f) {
+                full.difficulty = meta.difficulty;
             }
             books.set(index, full);
             return full;
@@ -917,6 +929,7 @@ public final class Library {
         m.charCount = book.charCount;
         m.dialoguePercent = book.dialoguePercent;
         m.avgSentenceLength = book.avgSentenceLength;
+        m.difficulty = book.difficulty;
         m.cover = book.cover;
         m.pageCount = book.pageCount > 0 ? book.pageCount : book.pages.size();
         m.vocabCount = book.vocabCount > 0 ? book.vocabCount : book.vocab.size();
@@ -1663,6 +1676,7 @@ public final class Library {
                 book.vocab = toVocabList(book.vocabMap, book.snippets);
                 trimGrams(book.grams);
                 for (PageInfo page : book.pages) trimGrams(page.grams);
+                book.difficulty = computeDifficulty(book);
                 return book;
             } finally {
                 zip.close();
@@ -1980,6 +1994,75 @@ public final class Library {
         return out.toString();
     }
 
+    private static double clamp01(double v) {
+        return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
+    }
+
+    private static boolean isDifficultyKanji(char c) {
+        return (c >= '\u4E00' && c <= '\u9FFF')
+                || (c >= '\u3400' && c <= '\u4DBF')
+                || (c >= '\uF900' && c <= '\uFAFF');
+    }
+
+    /**
+     * Objective per-book difficulty rating from 0.0 (easiest) to 5.0 (hardest),
+     * or -1f when the book has no text or no eligible vocabulary. Independent
+     * of the user's known-word state.
+     */
+    static float computeDifficulty(BookInfo book) {
+        if (book == null) return -1f;
+        long kanji = 0;
+        long nonSpace = 0;
+        if (book.pages != null) {
+            for (PageInfo page : book.pages) {
+                String text = page == null ? null : page.text;
+                if (text == null) continue;
+                for (int i = 0; i < text.length(); i++) {
+                    char c = text.charAt(i);
+                    if (Character.isWhitespace(c)) continue;
+                    nonSpace++;
+                    if (isDifficultyKanji(c)) kanji++;
+                }
+            }
+        }
+        if (nonSpace == 0) return -1f;
+
+        double vocabSum = 0.0;
+        long vocabCount = 0;
+        HashMap<String, Integer> map = book.vocabMap;
+        DictBin dict = JMDict.dict();
+        if (map != null && dict != null) {
+            for (Map.Entry<String, Integer> e : map.entrySet()) {
+                String w = e.getKey();
+                Integer countObj = e.getValue();
+                int count = countObj == null ? 0 : countObj;
+                if (count <= 0 || w == null || w.isEmpty()) continue;
+                if (!Tokenizer.isKeepableWord(w)) continue;
+                if (!JMDict.isContentWord(w)) continue;
+                if (JMNedict.isName(w)) continue;
+                if (dict.lookup(w) < 0) continue;
+                int rank = JitenRank.rank(w);
+                vocabSum += Math.log(rank + 2.0) * count;
+                vocabCount += count;
+            }
+        }
+        if (vocabCount == 0) return -1f;
+
+        double meanLog = vocabSum / vocabCount;
+        double vocabScore = clamp01((meanLog - 5.5) / (9.2 - 5.5));
+        double sentScore = clamp01((book.avgSentenceLength - 12.0) / (55.0 - 12.0));
+        double narrationScore = clamp01((70.0 - book.dialoguePercent) / (70.0 - 10.0));
+        double kanjiRatio = (double) kanji / nonSpace;
+        double kanjiScore = clamp01((kanjiRatio - 0.10) / (0.40 - 0.10));
+
+        double raw = 0.45 * vocabScore + 0.20 * sentScore
+                + 0.15 * narrationScore + 0.20 * kanjiScore;
+        double scaled = raw * 5.0;
+        if (scaled < 0.0) scaled = 0.0;
+        if (scaled > 5.0) scaled = 5.0;
+        return (float) (Math.round(scaled * 10.0) / 10.0);
+    }
+
     /** Computes character count, dialogue percentage, and average sentence length. */
     private static void computeTextStats(String text, BookInfo book) {
         long totalChars = 0;
@@ -2226,6 +2309,7 @@ public final class Library {
         rebuildDerived(book);
         book.pageCount = book.pages.size();
         book.vocabCount = book.vocab.size();
+        book.difficulty = computeDifficulty(book);
     }
 
     /**
@@ -2327,6 +2411,8 @@ public final class Library {
         public long charCount;
         public double dialoguePercent;
         public double avgSentenceLength;
+        // Objective difficulty rating 0.0..5.0, or -1 when unrated.
+        public float difficulty = -1f;
         public byte[] cover;
         // Counts are kept in the metadata row so sorting and cards stay cheap.
         public int pageCount;
@@ -2363,6 +2449,7 @@ public final class Library {
         long charCount;
         double dialoguePercent;
         double avgSentenceLength;
+        float difficulty = -1f;
         byte[] cover;
         int pageCount;
         int vocabCount;
@@ -2376,6 +2463,7 @@ public final class Library {
             b.charCount = charCount;
             b.dialoguePercent = dialoguePercent;
             b.avgSentenceLength = avgSentenceLength;
+            b.difficulty = difficulty;
             b.cover = cover;
             b.pageCount = pageCount;
             b.vocabCount = vocabCount;

@@ -36,7 +36,7 @@ final class StorageDb extends SQLiteOpenHelper {
     private static final String PROFILES = "profiles";
     private static final String DB_NAME = "mokuroku.db";
     // Bump together with Library.CACHE_VERSION when the stored format changes.
-    private static final int DB_VERSION = 21;
+    private static final int DB_VERSION = 22;
     private static final int CHUNK_BYTES = 256 * 1024;
     private static final String KNOWN_OVERRIDES = "known_overrides";
     private static final String ANKI_KNOWN = "anki_known";
@@ -151,6 +151,37 @@ final class StorageDb extends SQLiteOpenHelper {
         if (oldVersion < 21) {
             createCoverageIndex(db);
         }
+        if (oldVersion < 22) {
+            backfillDifficulty(db);
+        }
+    }
+
+    /** Computes and stores the objective difficulty rating for existing books. */
+    private void backfillDifficulty(SQLiteDatabase db) {
+        Library.ensureDictionaries(appContext);
+        ArrayList<Long> ids = new ArrayList<Long>();
+        Cursor c = db.query(BOOKS, new String[]{"_id"}, null, null, null, null, "_id");
+        try {
+            while (c.moveToNext()) ids.add(c.getLong(0));
+        } finally {
+            c.close();
+        }
+        for (int i = 0; i < ids.size(); i++) {
+            long id = ids.get(i);
+            byte[] raw = readChunks(db, id);
+            if (raw == null || raw.length == 0) continue;
+            // deserialize() rebuilds derived data and keeps any MKB2 difficulty.
+            Library.BookInfo book = deserialize(raw);
+            if (book == null) continue;
+            if (book.difficulty < 0f) {
+                book.difficulty = Library.computeDifficulty(book);
+            }
+            byte[] meta = serializeMeta(book);
+            if (meta == null) continue;
+            ContentValues cv = new ContentValues();
+            cv.put("meta", meta);
+            db.update(BOOKS, cv, "_id=?", new String[]{String.valueOf(id)});
+        }
     }
 
     private void retokenizeAll(SQLiteDatabase db) {
@@ -237,8 +268,10 @@ final class StorageDb extends SQLiteOpenHelper {
      * are rebuilt from the page text when one book is opened. Tokens are also
      * canonicalised so repeated words are written once per book.
      */
-    private static final int BOOK_MAGIC = 0x4D4B4231; // "MKB1"
-    private static final int META_MAGIC = 0x4D4B4D31; // "MKM1"
+    private static final int BOOK_MAGIC = 0x4D4B4232; // "MKB2"
+    private static final int BOOK_MAGIC_V1 = 0x4D4B4231; // "MKB1"
+    private static final int META_MAGIC = 0x4D4B4D32; // "MKM2"
+    private static final int META_MAGIC_V1 = 0x4D4B4D31; // "MKM1"
 
     private static void writeStr(java.io.DataOutputStream out, String s) throws IOException {
         out.writeUTF(s == null ? "" : s);
@@ -263,6 +296,7 @@ final class StorageDb extends SQLiteOpenHelper {
                 out.writeLong(book.charCount);
                 out.writeDouble(book.dialoguePercent);
                 out.writeDouble(book.avgSentenceLength);
+                out.writeFloat(book.difficulty);
                 if (book.cover == null) {
                     out.writeInt(-1);
                 } else {
@@ -343,6 +377,7 @@ final class StorageDb extends SQLiteOpenHelper {
             out.writeLong(book.charCount);
             out.writeDouble(book.dialoguePercent);
             out.writeDouble(book.avgSentenceLength);
+            out.writeFloat(book.difficulty);
             if (book.cover == null) {
                 out.writeInt(-1);
             } else {
@@ -362,7 +397,7 @@ final class StorageDb extends SQLiteOpenHelper {
         if (data != null && data.length >= 4) {
             int magic = ((data[0] & 0xFF) << 24) | ((data[1] & 0xFF) << 16)
                     | ((data[2] & 0xFF) << 8) | (data[3] & 0xFF);
-            if (magic == META_MAGIC) {
+            if (magic == META_MAGIC || magic == META_MAGIC_V1) {
                 try {
                     java.io.DataInputStream in = new java.io.DataInputStream(
                             new ByteArrayInputStream(data, 4, data.length - 4));
@@ -374,6 +409,8 @@ final class StorageDb extends SQLiteOpenHelper {
                     b.charCount = in.readLong();
                     b.dialoguePercent = in.readDouble();
                     b.avgSentenceLength = in.readDouble();
+                    if (magic == META_MAGIC) b.difficulty = in.readFloat();
+                    else b.difficulty = -1f;
                     int coverLen = in.readInt();
                     if (coverLen >= 0) {
                         b.cover = new byte[coverLen];
@@ -389,7 +426,13 @@ final class StorageDb extends SQLiteOpenHelper {
             }
         }
         Object o = readObject(data);
-        return o instanceof Library.BookMeta ? ((Library.BookMeta) o).toBook() : null;
+        if (o instanceof Library.BookMeta) {
+            Library.BookInfo b = ((Library.BookMeta) o).toBook();
+            // Legacy serialized rows predate difficulty; let the v22 backfill compute it.
+            b.difficulty = -1f;
+            return b;
+        }
+        return null;
     }
 
     private static final int PROFILE_MAGIC = 0x4D4B5035; // "MKP5"
@@ -480,7 +523,7 @@ final class StorageDb extends SQLiteOpenHelper {
         if (data.length >= 4) {
             int magic = ((data[0] & 0xFF) << 24) | ((data[1] & 0xFF) << 16)
                     | ((data[2] & 0xFF) << 8) | (data[3] & 0xFF);
-            if (magic == BOOK_MAGIC) {
+            if (magic == BOOK_MAGIC || magic == BOOK_MAGIC_V1) {
                 try {
                     java.util.zip.InflaterInputStream inf = new java.util.zip.InflaterInputStream(
                             new ByteArrayInputStream(data, 4, data.length - 4));
@@ -495,6 +538,8 @@ final class StorageDb extends SQLiteOpenHelper {
                         book.charCount = in.readLong();
                         book.dialoguePercent = in.readDouble();
                         book.avgSentenceLength = in.readDouble();
+                        if (magic == BOOK_MAGIC) book.difficulty = in.readFloat();
+                        else book.difficulty = -1f;
                         int coverLen = in.readInt();
                         if (coverLen >= 0) {
                             book.cover = new byte[coverLen];
@@ -540,6 +585,8 @@ final class StorageDb extends SQLiteOpenHelper {
             Object o = readObject(data);
             if (!(o instanceof Library.BookInfo)) return null;
             book = (Library.BookInfo) o;
+            // Legacy serialized rows predate difficulty.
+            book.difficulty = -1f;
         }
         Library.rebuildDerived(book);
         book.loaded = true;

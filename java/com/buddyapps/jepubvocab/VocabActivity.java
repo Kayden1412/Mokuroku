@@ -1,6 +1,7 @@
 package com.buddyapps.jepubvocab;
 
 import android.app.Activity;
+import android.content.Context;
 import android.content.DialogInterface;
 import android.os.Bundle;
 import android.text.Editable;
@@ -71,7 +72,10 @@ public class VocabActivity extends Activity {
     private TextView filterSummary;
     private int stateMask;
     private boolean stateExclude;
+    // UI-thread cache. Background filter runs get a snapshot and commit their
+    // resolved states back only when their filterGeneration is still current.
     private final HashMap<String, Integer> stateCache = new HashMap<String, Integer>();
+    private int filterGeneration;
     private boolean oneBook;
     private Library.BookInfo book;
     private int sortMode;
@@ -217,6 +221,7 @@ public class VocabActivity extends Activity {
             }
         });
         root.addView(list);
+        Ui.applySystemBarInsets(root);
         setContentView(root);
 
         if (oneBook) {
@@ -339,34 +344,75 @@ public class VocabActivity extends Activity {
         return sb.toString();
     }
 
-    private int stateOf(Map<String, Integer> known, String word) {
+    private int stateOf(Map<String, Integer> known, Map<String, Integer> cache, String word) {
         String w = KnownWords.normalize(word);
-        Integer cached = stateCache.get(w);
+        Integer cached = cache.get(w);
         if (cached != null) return cached;
         int st = KnownWords.stateFromMap(known, w);
-        stateCache.put(w, st);
+        cache.put(w, st);
         return st;
     }
 
     private void applyFilter() {
-        String query = search.getText().toString().trim().toLowerCase(Locale.ROOT);
-        boolean hasQuery = !query.isEmpty();
-        boolean hasStateFilter = stateMask != 0;
-        Map<String, Integer> known = hasStateFilter ? KnownWords.effectiveMap(this) : null;
-        entries.clear();
-        for (Library.VocabEntry e : allEntries) {
-            if (hasQuery) {
-                if (e.word == null || !e.word.toLowerCase(Locale.ROOT).contains(query)) continue;
+        final int generation = ++filterGeneration;
+        final String query = search.getText().toString().trim().toLowerCase(Locale.ROOT);
+        final boolean hasQuery = !query.isEmpty();
+
+        if (stateMask == 0) {
+            entries.clear();
+            for (Library.VocabEntry e : allEntries) {
+                if (hasQuery
+                        && (e.word == null || !e.word.toLowerCase(Locale.ROOT).contains(query))) {
+                    continue;
+                }
+                entries.add(e);
             }
-            if (hasStateFilter) {
-                int st = stateOf(known, e.word);
-                boolean selected = (stateMask & (1 << st)) != 0;
-                if (stateExclude == selected) continue;
-            }
-            entries.add(e);
+            adapter.notifyDataSetChanged();
+            updateCount();
+            return;
         }
-        adapter.notifyDataSetChanged();
-        updateCount();
+
+        final int mask = stateMask;
+        final boolean exclude = stateExclude;
+        final ArrayList<Library.VocabEntry> snapshot =
+                new ArrayList<Library.VocabEntry>(allEntries);
+        if (!JMDict.isLoaded()) stateCache.clear();
+        final HashMap<String, Integer> cacheSnapshot =
+                new HashMap<String, Integer>(stateCache);
+        countLabel.setText("Filtering…");
+        final Context app = getApplicationContext();
+        new Thread(new Runnable() {
+            @Override public void run() {
+                KnownWords.ensureLoaded(app);
+                if (!JMDict.isLoaded()) JMDict.load(app);
+                final Map<String, Integer> known = KnownWords.effectiveMap(app);
+                final HashMap<String, Integer> resolved =
+                        new HashMap<String, Integer>(cacheSnapshot);
+                final ArrayList<Library.VocabEntry> result =
+                        new ArrayList<Library.VocabEntry>();
+                for (Library.VocabEntry e : snapshot) {
+                    if (hasQuery
+                            && (e.word == null
+                            || !e.word.toLowerCase(Locale.ROOT).contains(query))) {
+                        continue;
+                    }
+                    int st = stateOf(known, resolved, e.word);
+                    boolean selected = (mask & (1 << st)) != 0;
+                    if (exclude == selected) continue;
+                    result.add(e);
+                }
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        if (isFinishing() || generation != filterGeneration) return;
+                        stateCache.putAll(resolved);
+                        entries.clear();
+                        entries.addAll(result);
+                        adapter.notifyDataSetChanged();
+                        updateCount();
+                    }
+                });
+            }
+        }, "vocab-filter").start();
     }
 
     private void applySort() {

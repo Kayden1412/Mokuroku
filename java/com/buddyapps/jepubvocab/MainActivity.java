@@ -7,7 +7,6 @@ import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
 import android.text.Editable;
@@ -46,7 +45,8 @@ public class MainActivity extends Activity {
     private static final String[] VIEW_NAMES = {"Card", "List", "Grid"};
     private static final String[] SORT_NAMES = {
             "Name", "Time added", "Characters", "Words", "Dialogue", "Avg sentence length",
-            "Coverage (occ)", "Coverage (words)", "Readable %", "i+1 sentences"};
+            "Coverage (occ)", "Coverage (words)", "Readable %", "i+1 sentences",
+            "Difficulty"};
 
     private SharedPreferences prefs;
     private int viewMode;
@@ -69,8 +69,6 @@ public class MainActivity extends Activity {
     private View storageView;
     private LinearLayout storageList;
     private TextView storageSummary;
-    private Button libraryTab;
-    private Button storageTab;
 
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -180,6 +178,7 @@ public class MainActivity extends Activity {
                     @Override public void onTab(int index) { showTab(index == 0); }
                 }));
 
+        Ui.applySystemBarInsets(root);
         setContentView(root);
         showTab(true);
 
@@ -254,46 +253,6 @@ public class MainActivity extends Activity {
     private int dp(int value) { return Ui.dp(this, value); }
 
     // ------------------------------------------------------------- bottom tabs
-
-    private View buildTabs() {
-        LinearLayout tabs = new LinearLayout(this);
-        tabs.setOrientation(LinearLayout.HORIZONTAL);
-        View top = new View(this);
-        top.setBackgroundColor(Ui.dividerColor(this));
-        top.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 1));
-
-        libraryTab = tabButton("Library", R.drawable.ic_view_list, new View.OnClickListener() {
-            @Override public void onClick(View v) { showTab(true); }
-        });
-        storageTab = tabButton("Storage", R.drawable.ic_delete, new View.OnClickListener() {
-            @Override public void onClick(View v) { showTab(false); }
-        });
-        libraryTab.setLayoutParams(new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        storageTab.setLayoutParams(new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        tabs.addView(libraryTab);
-        tabs.addView(storageTab);
-        // The divider is drawn by the top of this bar, not by tab buttons.
-        LinearLayout wrapper = new LinearLayout(this);
-        wrapper.setOrientation(LinearLayout.VERTICAL);
-        wrapper.addView(top);
-        wrapper.addView(tabs, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        return wrapper;
-    }
-
-    private Button tabButton(String label, int icon, View.OnClickListener listener) {
-        Button b = new Button(this);
-        b.setText(label);
-        b.setTextSize(12);
-        b.setAllCaps(false);
-        b.setCompoundDrawablesWithIntrinsicBounds(0, icon, 0, 0);
-        b.setBackgroundColor(Color.TRANSPARENT);
-        b.setOnClickListener(listener);
-        return b;
-    }
 
     private void showTab(boolean library) {
         libraryView.setVisibility(library ? View.VISIBLE : View.GONE);
@@ -440,7 +399,7 @@ public class MainActivity extends Activity {
                                         @Override public void run() {
                                             if (isFinishing() || info == null) return;
                                             if (workerId != coverageWorkerId.get()) return;
-                                            if (sortMode >= 6) info.setText("Computing coverage… " + p + " / " + snapshot.size());
+                                            if (sortMode >= 6 && sortMode <= 9) info.setText("Computing coverage… " + p + " / " + snapshot.size());
                                         }
                                     });
                                 }
@@ -457,11 +416,11 @@ public class MainActivity extends Activity {
                     @Override public void run() {
                         if (isFinishing()) return;
                         if (workerId != coverageWorkerId.get()) return;
-                        if (any && sortMode >= 6 && sortMode == sortAtStart) refresh();
+                        if (any && sortMode >= 6 && sortMode <= 9 && sortMode == sortAtStart) refresh();
                         else if (any) {
                             if (listAdapter != null) listAdapter.notifyDataSetChanged();
                             if (gridAdapter != null) gridAdapter.notifyDataSetChanged();
-                        } else if (sortMode >= 6) {
+                        } else if (sortMode >= 6 && sortMode <= 9) {
                             refresh();
                         }
                     }
@@ -719,6 +678,15 @@ public class MainActivity extends Activity {
         final int sort = sortMode;
         Collections.sort(displayed, new Comparator<Library.BookInfo>() {
             @Override public int compare(Library.BookInfo a, Library.BookInfo b) {
+                if (sort == 10) {
+                    boolean ua = a.difficulty < 0f;
+                    boolean ub = b.difficulty < 0f;
+                    // Unrated books always stay at the end, in either direction.
+                    if (ua != ub) return ua ? 1 : -1;
+                    if (ua) return 0;
+                    int result = Float.compare(a.difficulty, b.difficulty);
+                    return sortDescending ? -result : result;
+                }
                 int result;
                 if (sort == 1) result = Long.compare(a.addedAt, b.addedAt);
                 else if (sort == 2) result = Long.compare(a.charCount, b.charCount);
@@ -741,7 +709,7 @@ public class MainActivity extends Activity {
         refreshStorage();
         // Coverage needs the full text of every book, so only build it when
         // the user actually orders by a coverage key.
-        if (sortMode >= 6) loadCoverageAsync();
+        if (sortMode >= 6 && sortMode <= 9) loadCoverageAsync();
         else coverageWorkerId.incrementAndGet();
     }
 

@@ -76,6 +76,8 @@ public class BookActivity extends Activity {
         TextView title = Ui.label(this, book.title, 18, Ui.primary(this), true);
         title.setMaxLines(3);
         heading.addView(title);
+        TextView diffBadge = Ui.difficultyBadge(this, book.difficulty, 11);
+        if (diffBadge != null) heading.addView(diffBadge);
         String subtitle = book.fileName;
         if (book.author != null && !book.author.trim().isEmpty()) {
             subtitle += "  ·  " + book.author.trim();
@@ -229,6 +231,7 @@ public class BookActivity extends Activity {
         switchSimilarViews();
 
         applyFilter();
+        Ui.applySystemBarInsets(root);
         setContentView(root);
 
         final Library.BookInfo source = book;

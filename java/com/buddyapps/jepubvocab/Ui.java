@@ -32,6 +32,8 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewOutlineProvider;
 import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -186,24 +188,72 @@ final class Ui {
     static void applyWindowStyle(Activity a) {
         Window w = a.getWindow();
         if (w == null) return;
-        w.setStatusBarColor(bg(a));
-        w.setNavigationBarColor(surfaceContainer(a));
         View decor = w.getDecorView();
-        if (decor != null) {
-            int flags = decor.getSystemUiVisibility();
-            if (dark(a)) {
-                flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-                if (Build.VERSION.SDK_INT >= 26) {
+
+        if (Build.VERSION.SDK_INT >= 30) {
+            // Edge-to-edge on Android 11+; the root view pads itself with the
+            // system-bar and cutout insets via applySystemBarInsets().
+            w.setDecorFitsSystemWindows(false);
+            if (Build.VERSION.SDK_INT < 35) {
+                w.setStatusBarColor(Color.TRANSPARENT);
+                w.setNavigationBarColor(Color.TRANSPARENT);
+            }
+            WindowInsetsController controller = w.getInsetsController();
+            if (controller != null) {
+                int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                controller.setSystemBarsAppearance(dark(a) ? 0 : mask, mask);
+            }
+        } else {
+            // Legacy edge-to-edge: draw behind the bars and pad the root view.
+            w.setStatusBarColor(bg(a));
+            w.setNavigationBarColor(surfaceContainer(a));
+            if (decor != null) {
+                int flags = decor.getSystemUiVisibility();
+                flags |= View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
+                if (dark(a)) {
+                    flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
                     flags &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
-                }
-            } else {
-                flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-                if (Build.VERSION.SDK_INT >= 26) {
+                } else {
+                    flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
                     flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
                 }
+                decor.setSystemUiVisibility(flags);
             }
-            decor.setSystemUiVisibility(flags);
         }
+    }
+
+    /** Pads a root view below the status bar/cutout and above the navigation bar. */
+    static void applySystemBarInsets(final View target) {
+        if (target == null) return;
+        final int baseLeft = target.getPaddingLeft();
+        final int baseTop = target.getPaddingTop();
+        final int baseRight = target.getPaddingRight();
+        final int baseBottom = target.getPaddingBottom();
+        target.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+            @Override public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                int left = 0, top = 0, right = 0, bottom = 0;
+                if (Build.VERSION.SDK_INT >= 30) {
+                    android.graphics.Insets bars = insets.getInsets(
+                            WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                    left = bars.left;
+                    top = bars.top;
+                    right = bars.right;
+                    bottom = bars.bottom;
+                } else {
+                    left = insets.getSystemWindowInsetLeft();
+                    top = insets.getSystemWindowInsetTop();
+                    right = insets.getSystemWindowInsetRight();
+                    bottom = insets.getSystemWindowInsetBottom();
+                }
+                v.setPadding(baseLeft + left, baseTop + top,
+                        baseRight + right, baseBottom + bottom);
+                return insets;
+            }
+        });
+        target.requestApplyInsets();
     }
 
     // ---- Material 3 reusable components ----
@@ -680,6 +730,41 @@ final class Ui {
         return String.format(Locale.US, "%.1f", value);
     }
 
+    /** Difficulty rating text, e.g. "2.8 / 5.0"; empty when unrated. */
+    static String difficultyText(float d) {
+        if (d < 0f) return "";
+        return String.format(Locale.US, "%.1f / 5.0", d);
+    }
+
+    /** Semantic difficulty color: easy green, medium blue, hard warm tint. */
+    static int difficultyColor(Context c, float d) {
+        if (d < 2.0f) return green(c);
+        if (d < 3.5f) return blue(c);
+        return dark(c) ? Color.rgb(255, 179, 146) : Color.rgb(160, 52, 18);
+    }
+
+    /** Compact difficulty pill, or null when the book is unrated. */
+    static TextView difficultyBadge(Context c, float d, int sp) {
+        String text = difficultyText(d);
+        if (text.isEmpty()) return null;
+        TextView tv = new TextView(c);
+        tv.setText("Difficulty " + text);
+        tv.setTextSize(sp);
+        tv.setTextColor(difficultyColor(c, d));
+        tv.setTypeface(null, Typeface.BOLD);
+        tv.setSingleLine(true);
+        tv.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        tv.setPadding(dp(c, 8), dp(c, 3), dp(c, 8), dp(c, 3));
+        tv.setBackground(roundedShape(c, surfaceContainerHigh(c), 8, true));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(c, 3);
+        lp.bottomMargin = dp(c, 3);
+        tv.setLayoutParams(lp);
+        return tv;
+    }
+
     /** Compact byte count for the Storage tab. */
     static String size(long bytes) {
         if (bytes >= 1024L * 1024L) {
@@ -799,6 +884,8 @@ final class Ui {
             title.setLines(2);
             title.setEllipsize(android.text.TextUtils.TruncateAt.END);
             box.addView(title);
+            TextView diffGrid = difficultyBadge(c, book.difficulty, 9);
+            if (diffGrid != null) box.addView(diffGrid);
             TextView stats = label(c, sub, 10, secondary(c), false);
             stats.setMaxLines(3);
             stats.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -823,6 +910,8 @@ final class Ui {
                 primary(c), true);
         title.setMaxLines(2);
         texts.addView(title);
+        TextView diff = difficultyBadge(c, book.difficulty, 10);
+        if (diff != null) texts.addView(diff);
         TextView stats = label(c, sub, 11, secondary(c), false);
         stats.setMaxLines(4);
         texts.addView(stats);

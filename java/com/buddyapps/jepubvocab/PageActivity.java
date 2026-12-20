@@ -31,10 +31,12 @@ public class PageActivity extends Activity {
         Ui.applyWindowStyle(this);
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(Ui.bg(this));
+        scroll.setClipToPadding(false);
         final LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 32));
         scroll.addView(root);
+        Ui.applySystemBarInsets(root);
         setContentView(scroll);
 
         root.addView(Ui.topBar(this, "Page " + Ui.num(page.number) + " of "
