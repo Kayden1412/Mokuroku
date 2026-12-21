@@ -1854,7 +1854,7 @@ public final class Library {
         int i = 0;
         int n = html.length();
         while (i < n) {
-            int start = indexOfIgnoreCase(html, "<ruby", i);
+            int start = findTagStart(html, "<ruby", i);
             if (start < 0) return;
             int openEnd = html.indexOf('>', start);
             if (openEnd < 0) return;
@@ -1864,7 +1864,7 @@ public final class Library {
             int baseCursor = 0;
             int search = 0;
             while (true) {
-                int rt = indexOfIgnoreCase(inner, "<rt", search);
+                int rt = findTagStart(inner, "<rt", search);
                 if (rt < 0) break;
                 int rtOpen = inner.indexOf('>', rt);
                 if (rtOpen < 0) break;
@@ -1892,7 +1892,7 @@ public final class Library {
 
     /** Removes {@code <rp>...</rp>} fallback markup from a ruby block. */
     private static String stripRubyRp(String s) {
-        int pos = indexOfIgnoreCase(s, "<rp", 0);
+        int pos = findTagStart(s, "<rp", 0);
         if (pos < 0) return s;
         StringBuilder sb = new StringBuilder(s.length());
         int cur = 0;
@@ -1910,7 +1910,7 @@ public final class Library {
                 }
                 cur = close + 5;
             }
-            pos = indexOfIgnoreCase(s, "<rp", cur);
+            pos = findTagStart(s, "<rp", cur);
         }
         sb.append(s, cur, s.length());
         return sb.toString();
@@ -1927,6 +1927,19 @@ public final class Library {
         int max = s.length() - needle.length();
         for (int i = Math.max(0, from); i <= max; i++) {
             if (s.regionMatches(true, i, needle, 0, needle.length())) return i;
+        }
+        return -1;
+    }
+
+    /** Finds an opening tag whose name is not a prefix of a longer tag. */
+    private static int findTagStart(String s, String tagName, int from) {
+        int max = s.length() - tagName.length();
+        for (int i = Math.max(0, from); i <= max; i++) {
+            if (!s.regionMatches(true, i, tagName, 0, tagName.length())) continue;
+            int after = i + tagName.length();
+            if (after >= s.length()) continue;
+            char c = s.charAt(after);
+            if (c == '>' || c == '/' || Character.isWhitespace(c)) return i;
         }
         return -1;
     }

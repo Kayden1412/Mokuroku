@@ -69,6 +69,9 @@ public final class RubyRegressionTest {
             expectRuby("nested inline markup in base and reading",
                     "<ruby><b>東</b>京<rt><span>とう</span>きょう</rt></ruby>",
                     map("東京", "とうきょう"));
+            expectRuby("rtc is not rt",
+                    "<ruby><rtc>東京</rtc><rt>とうきょう</rt></ruby>",
+                    map("東京", "とうきょう"));
         } catch (Throwable t) {
             System.err.println("FAILED after " + passed + " checks");
             t.printStackTrace(System.err);

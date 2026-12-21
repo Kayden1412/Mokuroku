@@ -550,7 +550,6 @@ final class Tokenizer {
                     char lastChar = text.charAt(start + j - 1);
                     boolean badPhrase = phraseLike && (r > PHRASE_RANK
                             || edgeClass == POS_PARTICLE
-                            || (edgeClass == POS_EXPR && r > PHRASE_RANK)
                             || ((isKanjiStart(ch0) || edgeClass == POS_CONJ)
                                 && isParticleChar(lastChar) && r > 5000));
                     double penalty = (edgeClass == POS_EXPR && r > PHRASE_RANK)
@@ -643,6 +642,10 @@ final class Tokenizer {
                 String surface = text.substring(absI, start + j);
                 String[] candidates = elongationCandidates(surface);
                 if (candidates == null) continue;
+                boolean found = false;
+                double bestCost = Double.MAX_VALUE;
+                byte bestClass = POS_UNKNOWN;
+                String bestLemma = null;
                 for (int ci = 0; ci < candidates.length; ci++) {
                     String lookupForm = toTrieString(candidates[ci]);
                     String lemma;
@@ -664,9 +667,16 @@ final class Tokenizer {
                             + (r >= DEFAULT_RANK ? UNRANKED_PENALTY : 0.0)
                             + ELONGATION_COST;
                     if (hintLen[i] == j - i) c -= HINT_DIRECT_BONUS;
-                    edges.add(j, edgeClass, c, lemma);
-                    break;
+                    // Candidates are ordered base-before-+い, so strict <
+                    // keeps the base form on equal cost.
+                    if (!found || c < bestCost) {
+                        found = true;
+                        bestCost = c;
+                        bestClass = edgeClass;
+                        bestLemma = lemma;
+                    }
                 }
+                if (found) edges.add(j, bestClass, bestCost, bestLemma);
             }
 
             // 5. Unknown / OOV fallback edges.
@@ -851,11 +861,13 @@ final class Tokenizer {
         String norm = normalizeElongation(surface);
         if (norm.equals(surface)) return null;
         ArrayList<String> list = new ArrayList<String>(4);
-        addElongCandidate(list, norm + "\u3044");
+        // Base forms first so ties prefer norm over norm + い (and the
+        // stripped stem over stripped + い).
         addElongCandidate(list, norm);
+        addElongCandidate(list, norm + "\u3044");
         String stripped = stripSmallTsu(norm);
-        addElongCandidate(list, stripped + "\u3044");
         addElongCandidate(list, stripped);
+        addElongCandidate(list, stripped + "\u3044");
         if (list.isEmpty()) return null;
         return list.toArray(new String[list.size()]);
     }

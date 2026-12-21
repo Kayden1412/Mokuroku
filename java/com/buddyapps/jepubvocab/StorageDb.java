@@ -220,7 +220,6 @@ final class StorageDb extends SQLiteOpenHelper {
         int workers = Math.min(4, Math.max(2, Runtime.getRuntime().availableProcessors()));
         ExecutorService pool = Executors.newFixedThreadPool(workers);
         try {
-            outer:
             for (int base = 0; base < ids.size(); base += workers) {
                 int limit = Math.min(ids.size(), base + workers);
                 ArrayList<RetokenizeJob> jobs =
@@ -237,7 +236,7 @@ final class StorageDb extends SQLiteOpenHelper {
                     futures = pool.invokeAll(jobs);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
-                    break;
+                    throw new RuntimeException("Library upgrade interrupted", e);
                 }
                 for (int i = 0; i < futures.size(); i++) {
                     RetokenizeResult result;
@@ -245,7 +244,7 @@ final class StorageDb extends SQLiteOpenHelper {
                         result = futures.get(i).get();
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
-                        break outer;
+                        throw new RuntimeException("Library upgrade interrupted", e);
                     } catch (ExecutionException e) {
                         Throwable cause = e.getCause();
                         if (cause instanceof RuntimeException) throw (RuntimeException) cause;
