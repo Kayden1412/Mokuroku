@@ -41,6 +41,8 @@ final class Tokenizer {
     private static final byte POS_NUM = 11;
     private static final byte POS_EXPR = 12;
     private static final int POS_CLASSES = 13;
+    private static final int BOS = POS_CLASSES;
+    private static final int STATES = POS_CLASSES + 1;
 
     // Fallback for words without a Jiten rank (full list peaks around 412k).
     private static final int DEFAULT_RANK = 413000;
@@ -59,7 +61,6 @@ final class Tokenizer {
     private static final int MAX_WORD_LEN = 16;
     private static final int MAX_KANJI_FALLBACK = 8;
     private static final int MAX_INFLECT_CACHE = 32768;
-    private static final int BEAM = 2;
 
     private static final double BASE_WORD_COST = 4.5;
     private static final double UNK_KANJI_BASE = 22.0;
@@ -67,7 +68,9 @@ final class Tokenizer {
     private static final double UNK_KATA_BASE = 20.0;
     private static final double UNK_KATA_STEP = 2.0;
     private static final double UNK_CHAR_COST = 24.0;
-    private static final double CONTRACTION_COST = 0.8;
+    private static final double INFLECT_BASE_COST = 0.9;
+    private static final double INFLECT_STEP_COST = 0.4;
+    private static final double CONTRACTION_COST = 1.4;
     private static final double ELONGATION_COST = 0.6;
     private static final double HINT_DIRECT_BONUS = 1.2;
     private static final double HINT_INFLECT_BONUS = 0.5;
@@ -86,15 +89,34 @@ final class Tokenizer {
 
     // Longest suffixes first; expansion is fed back through the deinflector.
     private static final String[] CONT_SUFFIX = {
-            "ちゃった", "じゃった", "ちゃう", "じゃう", "てる", "てた", "でる", "でた",
-            "なきゃ", "なくちゃ", "なくては", "とった", "どいた", "とく", "どく",
-            "っす", "すか"
+            "じまった", "じゃった", "ちまった", "ちゃった", "なきゃあ", "なくちゃ", "なくては", "じまう", "じゃう", "ちまう", "ちゃう",
+            "っとく", "てった", "でった", "とった", "どいた", "なきゃ", "すか", "っす", "てぇ", "てく", "てた", "てっ", "てる",
+            "でぇ", "でく", "でた", "でっ", "でる", "とく", "とる", "どく", "どる", "ねぇ", "ねえ"
     };
     private static final String[] CONT_EXPAND = {
-            "てしまった", "でしまった", "てしまう", "でしまう", "ている", "ていた",
-            "でいる", "でいた", "ない", "ない", "ない", "ておいた", "でおいた",
-            "ておく", "でおく", "です", "ですか"
+            "でしまった", "でしまった", "てしまった", "てしまった", "なければ", "なくては", "ない", "でしまう", "でしまう", "てしまう",
+            "てしまう", "っておく", "ていった", "でいった", "ておいた", "でおいた", "なければ", "ですか", "です", "たい", "ていく",
+            "ていた", "てい", "ている", "だい", "でいく", "でいた", "でい", "でいる", "ておく", "ておる", "でおく", "でおる", "ない",
+            "ない"
     };
+
+    // Kyūjitai -> shinjitai folding for dictionary lookup only. Stored as
+    // consecutive old/new char pairs to keep the table compact and literal.
+    private static final String KYUJI_PAIRS =
+            "學学國国體体氣気醫医發発來来實実變変廣広會会萬万舊旧寫写澤沢邊辺齋斎櫻桜壓圧驛駅" +
+            "黑黒龍竜應応區区覺覚樂楽觀観關関歸帰驅駆經経輕軽缺欠劍剣險険縣県嚴厳號号碎砕濟済" +
+            "辭辞壽寿獸獣從従處処證証乘乗條条靜静戰戦禪禅雙双總総莊荘臺台擇択擔担單単遲遅晝昼" +
+            "蟲虫廳庁鐵鉄轉転點点黨党燈灯盜盗獨独貳弐賣売髮髪拔抜佛仏拂払辯弁寶宝沒没飜翻默黙" +
+            "與与豫予餘余搖揺覽覧亂乱禮礼靈霊戀恋勞労樓楼爐炉繪絵價価假仮畫画懷懐壞壊勸勧卷巻" +
+            "戲戯據拠峽峡曉暁勵励藝芸擊撃顯顕檢検權権獻献釋釈滿満溫温濕湿濱浜瀧滝澁渋灣湾爲為" +
+            "爭争亞亜惡悪圓円營営榮栄鹽塩歐欧奧奥鷗鴎橫横穩穏龜亀僞偽繩縄聲声裝装斷断團団傳伝" +
+            "腦脳廢廃讀読麥麦燒焼絕絶殘残淺浅踐践錢銭潛潜纖繊增増藏蔵臟臓巢巣屬属續続滯滞齒歯" +
+            "疊畳觸触譯訳譽誉數数隨随穗穂醉酔髓髄攝摂竊窃專専圖図粹粋樞枢肅粛遞逓鑄鋳鎭鎮壹壱" +
+            "隱隠圍囲擴拡歡歓陷陥顏顔犧犠挾挟狹狭薰薫徑径惠恵攜携繼継螢蛍劑剤蠶蚕慘惨兒児絲糸" +
+            "收収將将剩剰壤壌釀醸囑嘱寢寝愼慎眞真盡尽壯壮彈弾拜拝蠻蛮祕秘瓣弁籠篭脫脱虛虚齊斉" +
+            "德徳";
+    private static final HashMap<Character, Character> KYUJI =
+            new HashMap<Character, Character>(KYUJI_PAIRS.length() / 2);
 
     /**
      * Null-safe read-only view over the precompiled LOUDS trie in
@@ -202,6 +224,9 @@ final class Tokenizer {
             for (int i = 0; i < arr.length; i++) arr[i] = list.get(i);
             CONT_RULES.put(e.getKey(), arr);
         }
+        for (int i = 0; i + 1 < KYUJI_PAIRS.length(); i += 2) {
+            KYUJI.put(KYUJI_PAIRS.charAt(i), KYUJI_PAIRS.charAt(i + 1));
+        }
     }
 
     private static void t(int prev, int cur, double cost) {
@@ -250,8 +275,35 @@ final class Tokenizer {
         return (c >= '0' && c <= '9') || (c >= '\uFF10' && c <= '\uFF19');
     }
 
+    private static char foldKyuji(char c) {
+        Character folded = KYUJI.get(c);
+        return folded != null ? folded : c;
+    }
+
+    private static String foldKyuji(String s) {
+        if (s == null || s.isEmpty()) return s;
+        for (int i = 0; i < s.length(); i++) {
+            if (KYUJI.containsKey(s.charAt(i))) {
+                char[] chars = s.toCharArray();
+                for (int k = i; k < chars.length; k++) {
+                    Character folded = KYUJI.get(chars[k]);
+                    if (folded != null) chars[k] = folded;
+                }
+                return new String(chars);
+            }
+        }
+        return s;
+    }
+
     private static char toTrieChar(char c) {
-        return (c >= '0' && c <= '9') ? (char) (c - '0' + '\uFF10') : c;
+        if (c >= '0' && c <= '9') c = (char) (c - '0' + '\uFF10');
+        return foldKyuji(c);
+    }
+
+    private static String toTrieString(String s) {
+        char[] chars = s.toCharArray();
+        for (int i = 0; i < chars.length; i++) chars[i] = toTrieChar(chars[i]);
+        return new String(chars);
     }
 
     private static boolean isAllDigits(String s) {
@@ -269,7 +321,10 @@ final class Tokenizer {
 
     private static String normalizeDigits(String text, int from, int to) {
         StringBuilder sb = new StringBuilder(to - from);
-        for (int k = from; k < to; k++) sb.append(toTrieChar(text.charAt(k)));
+        for (int k = from; k < to; k++) {
+            char c = text.charAt(k);
+            sb.append((c >= '0' && c <= '9') ? (char) (c - '0' + '\uFF10') : c);
+        }
         return sb.toString();
     }
 
@@ -396,24 +451,24 @@ final class Tokenizer {
             elongPrefix[k + 1] = elongPrefix[k] + (mark ? 1 : 0);
         }
 
-        double[][] dp = new double[BEAM][n + 1];
-        byte[][] cls = new byte[BEAM][n + 1];
-        int[][] prevPos = new int[BEAM][n + 1];
-        byte[][] prevSlot = new byte[BEAM][n + 1];
-        String[][] lemmaTok = new String[BEAM][n + 1];
-        for (int s = 0; s < BEAM; s++) {
+        double[][] dp = new double[STATES][n + 1];
+        int[][] prevPos = new int[STATES][n + 1];
+        byte[][] prevSlot = new byte[STATES][n + 1];
+        String[][] lemmaTok = new String[STATES][n + 1];
+        for (int s = 0; s < STATES; s++) {
             Arrays.fill(dp[s], Double.MAX_VALUE);
             Arrays.fill(prevPos[s], -1);
             Arrays.fill(prevSlot[s], (byte) -1);
         }
-        dp[0][0] = 0.0;
-        cls[0][0] = -1;
+        dp[BOS][0] = 0.0;
 
         for (int i = 0; i < n; i++) {
-            for (int slot = 0; slot < BEAM; slot++) {
+            int slotStart = (i == 0) ? BOS : 0;
+            int slotEnd = (i == 0) ? BOS + 1 : POS_CLASSES;
+            for (int slot = slotStart; slot < slotEnd; slot++) {
                 double baseCost = dp[slot][i];
                 if (baseCost >= Double.MAX_VALUE / 2) continue;
-                byte prevClass = cls[slot][i];
+                byte prevClass = slot == BOS ? (byte) -1 : (byte) slot;
                 int absI = start + i;
                 char ch0 = text.charAt(absI);
                 int maxEnd = Math.min(n, i + MAX_WORD_LEN);
@@ -447,7 +502,7 @@ final class Tokenizer {
                         String lemma = hasAsciiDigit
                                 ? normalizeDigits(text, absI, start + j)
                                 : null;
-                        relax(dp, cls, prevPos, prevSlot, lemmaTok, j, c, i, slot,
+                        relax(dp, prevPos, prevSlot, lemmaTok, j, c, i, slot,
                                 edgeClass, lemma);
                     }
                     if (j >= maxEnd) break;
@@ -470,19 +525,20 @@ final class Tokenizer {
                     }
                     for (int j = hiraEnd; j >= i + 2; j--) {
                         if (!isHira(text.charAt(start + j - 1))) continue;
-                        JMDict.InflectHit hit = cachedInflection(text.substring(absI, start + j));
+                        String surface = foldKyuji(text.substring(absI, start + j));
+                        JMDict.InflectHit hit = cachedInflection(surface);
                         if (hit != null) {
                             byte edgeClass = JMDict.posClassOf(hit.lemma);
                             double c = baseCost + BASE_WORD_COST + Math.log(hit.rank + 2.0)
                                     + (hit.rank >= DEFAULT_RANK ? UNRANKED_PENALTY : 0.0)
-                                    + 2.5 + 1.0 * hit.steps
+                                    + INFLECT_BASE_COST + INFLECT_STEP_COST * hit.steps
                                     + transition(prevClass, edgeClass);
                             if (hintLen[i] > 0 && hintRead[i] != null
                                     && j - i >= hintLen[i]
                                     && JMDict.readingMatches(hit.lemma, hintRead[i])) {
                                 c -= HINT_INFLECT_BONUS;
                             }
-                            relax(dp, cls, prevPos, prevSlot, lemmaTok, j, c, i, slot,
+                            relax(dp, prevPos, prevSlot, lemmaTok, j, c, i, slot,
                                     edgeClass, hit.lemma);
                         }
                     }
@@ -502,52 +558,57 @@ final class Tokenizer {
                             int prefixEnd = start + j - sl;
                             if (prefixEnd - start < Math.max(1, maxStemRel)) continue;
                             if (!text.regionMatches(prefixEnd, suffix, 0, sl)) continue;
-                            String expanded = text.substring(absI, prefixEnd) + CONT_EXPAND[r];
-                            JMDict.InflectHit hit = cachedInflection(expanded);
+                            String expanded = foldKyuji(
+                                    text.substring(absI, prefixEnd) + CONT_EXPAND[r]);
+                            JMDict.InflectHit hit = cachedContraction(expanded);
                             if (hit == null) continue;
                             byte edgeClass = JMDict.posClassOf(hit.lemma);
                             double c = baseCost + BASE_WORD_COST + Math.log(hit.rank + 2.0)
                                     + (hit.rank >= DEFAULT_RANK ? UNRANKED_PENALTY : 0.0)
-                                    + CONTRACTION_COST + 1.0 * hit.steps
+                                    + CONTRACTION_COST + INFLECT_STEP_COST * hit.steps
                                     + transition(prevClass, edgeClass);
                             if (hintLen[i] > 0 && hintRead[i] != null
                                     && j - i >= hintLen[i]
                                     && JMDict.readingMatches(hit.lemma, hintRead[i])) {
                                 c -= HINT_INFLECT_BONUS;
                             }
-                            relax(dp, cls, prevPos, prevSlot, lemmaTok, j, c, i, slot,
+                            relax(dp, prevPos, prevSlot, lemmaTok, j, c, i, slot,
                                     edgeClass, hit.lemma);
                         }
                     }
                 }
 
-                // 4. Emphatic elongation fallback (すごーい -> すごい).
+                // 4. Emphatic elongation fallback (すごーい -> すごい, やっばっっ -> やばい).
                 for (int j = i + 2; j <= maxEnd; j++) {
                     if (elongPrefix[j] - elongPrefix[i] == 0) continue;
                     String surface = text.substring(absI, start + j);
-                    String norm = normalizeElongation(surface);
-                    if (norm.equals(surface)) continue;
-                    String lemma = null;
-                    byte edgeClass = POS_UNKNOWN;
-                    int r = DEFAULT_RANK;
-                    int node2 = t.lookup(norm);
-                    if (node2 >= 0 && t.isWord(node2)) {
-                        lemma = norm;
-                        edgeClass = t.pos(node2);
-                        r = t.rank(node2) > 0 ? t.rank(node2) : DEFAULT_RANK;
-                    } else {
-                        JMDict.InflectHit hit = cachedInflection(norm);
-                        if (hit == null) continue;
-                        lemma = hit.lemma;
-                        edgeClass = JMDict.posClassOf(hit.lemma);
-                        r = hit.rank;
+                    String[] candidates = elongationCandidates(surface);
+                    if (candidates == null) continue;
+                    for (int ci = 0; ci < candidates.length; ci++) {
+                        String lookupForm = toTrieString(candidates[ci]);
+                        String lemma;
+                        byte edgeClass;
+                        int r;
+                        int node2 = t.lookup(lookupForm);
+                        if (node2 >= 0 && t.isWord(node2)) {
+                            lemma = lookupForm;
+                            edgeClass = t.pos(node2);
+                            r = t.rank(node2) > 0 ? t.rank(node2) : DEFAULT_RANK;
+                        } else {
+                            JMDict.InflectHit hit = cachedInflection(lookupForm);
+                            if (hit == null) continue;
+                            lemma = hit.lemma;
+                            edgeClass = JMDict.posClassOf(hit.lemma);
+                            r = hit.rank;
+                        }
+                        double c = baseCost + BASE_WORD_COST + Math.log(r + 2.0)
+                                + (r >= DEFAULT_RANK ? UNRANKED_PENALTY : 0.0)
+                                + ELONGATION_COST + transition(prevClass, edgeClass);
+                        if (hintLen[i] == j - i) c -= HINT_DIRECT_BONUS;
+                        relax(dp, prevPos, prevSlot, lemmaTok, j, c, i, slot,
+                                edgeClass, lemma);
+                        break;
                     }
-                    double c = baseCost + BASE_WORD_COST + Math.log(r + 2.0)
-                            + (r >= DEFAULT_RANK ? UNRANKED_PENALTY : 0.0)
-                            + ELONGATION_COST + transition(prevClass, edgeClass);
-                    if (hintLen[i] == j - i) c -= HINT_DIRECT_BONUS;
-                    relax(dp, cls, prevPos, prevSlot, lemmaTok, j, c, i, slot,
-                            edgeClass, lemma);
                 }
 
                 // 5. Unknown / OOV fallback edges.
@@ -556,44 +617,51 @@ final class Tokenizer {
                     while (dEnd < maxEnd && isDigitChar(text.charAt(start + dEnd))) dEnd++;
                     double cd = baseCost + BASE_WORD_COST + Math.log(100.0)
                             + transition(prevClass, POS_NUM);
-                    relax(dp, cls, prevPos, prevSlot, lemmaTok, dEnd, cd, i, slot,
+                    relax(dp, prevPos, prevSlot, lemmaTok, dEnd, cd, i, slot,
                             POS_NUM, null);
                 } else if (isKanjiStart(ch0)) {
                     double c1 = baseCost + UNK_KANJI_BASE
                             + transition(prevClass, POS_NOUN);
-                    relax(dp, cls, prevPos, prevSlot, lemmaTok, i + 1, c1, i, slot,
+                    relax(dp, prevPos, prevSlot, lemmaTok, i + 1, c1, i, slot,
                             POS_NOUN, null);
                     int kMax = Math.min(n, i + MAX_KANJI_FALLBACK);
                     for (int j = i + 2; j <= kMax; j++) {
                         if (!isKanji(text.charAt(start + j - 1))) break;
                         double ck = baseCost + UNK_KANJI_BASE + UNK_KANJI_STEP * (j - i - 1)
                                 + transition(prevClass, POS_NOUN);
-                        relax(dp, cls, prevPos, prevSlot, lemmaTok, j, ck, i, slot,
+                        relax(dp, prevPos, prevSlot, lemmaTok, j, ck, i, slot,
                                 POS_NOUN, null);
                     }
                 } else if (isKata(ch0)) {
                     double c1 = baseCost + UNK_CHAR_COST
                             + transition(prevClass, POS_NOUN);
-                    relax(dp, cls, prevPos, prevSlot, lemmaTok, i + 1, c1, i, slot,
+                    relax(dp, prevPos, prevSlot, lemmaTok, i + 1, c1, i, slot,
                             POS_NOUN, null);
                     for (int j = i + 2; j <= maxEnd; j++) {
                         if (!isKata(text.charAt(start + j - 1))) break;
                         double ck = baseCost + UNK_KATA_BASE + UNK_KATA_STEP * (j - i - 1)
                                 + transition(prevClass, POS_NOUN);
-                        relax(dp, cls, prevPos, prevSlot, lemmaTok, j, ck, i, slot,
+                        relax(dp, prevPos, prevSlot, lemmaTok, j, ck, i, slot,
                                 POS_NOUN, null);
                     }
                 } else {
                     double c1 = baseCost + UNK_CHAR_COST
                             + transition(prevClass, POS_UNKNOWN);
-                    relax(dp, cls, prevPos, prevSlot, lemmaTok, i + 1, c1, i, slot,
+                    relax(dp, prevPos, prevSlot, lemmaTok, i + 1, c1, i, slot,
                             POS_UNKNOWN, null);
                 }
             }
         }
 
-        int bestSlot = dp[1][n] < dp[0][n] ? 1 : 0;
-        if (dp[bestSlot][n] >= Double.MAX_VALUE / 2) bestSlot = 0;
+        int bestSlot = POS_UNKNOWN;
+        double bestCost = Double.MAX_VALUE;
+        for (int s = 0; s < POS_CLASSES; s++) {
+            if (dp[s][n] < bestCost) {
+                bestCost = dp[s][n];
+                bestSlot = s;
+            }
+        }
+        if (bestCost >= Double.MAX_VALUE / 2) bestSlot = POS_UNKNOWN;
 
         // Reconstruct the winning path in reverse, then emit in forward order.
         int count = 0;
@@ -624,27 +692,17 @@ final class Tokenizer {
         }
     }
 
-    private static void relax(double[][] dp, byte[][] cls, int[][] prevPos,
+    private static void relax(double[][] dp, int[][] prevPos,
                               byte[][] prevSlot, String[][] lemmaTok,
                               int j, double cost, int i, int slot,
                               byte edgeClass, String lemma) {
-        if (cost < dp[0][j]) {
-            dp[1][j] = dp[0][j];
-            cls[1][j] = cls[0][j];
-            prevPos[1][j] = prevPos[0][j];
-            prevSlot[1][j] = prevSlot[0][j];
-            lemmaTok[1][j] = lemmaTok[0][j];
-            dp[0][j] = cost;
-            cls[0][j] = edgeClass;
-            prevPos[0][j] = i;
-            prevSlot[0][j] = (byte) slot;
-            lemmaTok[0][j] = lemma;
-        } else if (cost < dp[1][j]) {
-            dp[1][j] = cost;
-            cls[1][j] = edgeClass;
-            prevPos[1][j] = i;
-            prevSlot[1][j] = (byte) slot;
-            lemmaTok[1][j] = lemma;
+        int nextSlot = (edgeClass >= 0 && edgeClass < POS_CLASSES)
+                ? edgeClass : POS_UNKNOWN;
+        if (cost < dp[nextSlot][j]) {
+            dp[nextSlot][j] = cost;
+            prevPos[nextSlot][j] = i;
+            prevSlot[nextSlot][j] = (byte) slot;
+            lemmaTok[nextSlot][j] = lemma;
         }
     }
 
@@ -670,6 +728,72 @@ final class Tokenizer {
             prev = c;
         }
         return out.toString();
+    }
+
+    /**
+     * Builds normalized forms for emphatic spellings. In addition to the
+     * standard ー removal / っっ collapse it strips inserted small っ and
+     * retries i-adjective stems (やっばっっ -> やば -> やばい, かわいー ->
+     * かわいい).
+     */
+    private static String[] elongationCandidates(String surface) {
+        String norm = normalizeElongation(surface);
+        if (norm.equals(surface)) return null;
+        ArrayList<String> list = new ArrayList<String>(4);
+        addElongCandidate(list, norm + "\u3044");
+        addElongCandidate(list, norm);
+        String stripped = stripSmallTsu(norm);
+        addElongCandidate(list, stripped + "\u3044");
+        addElongCandidate(list, stripped);
+        if (list.isEmpty()) return null;
+        return list.toArray(new String[list.size()]);
+    }
+
+    private static void addElongCandidate(ArrayList<String> list, String s) {
+        if (s == null || s.length() < 2) return;
+        if (!list.contains(s)) list.add(s);
+    }
+
+    private static String stripSmallTsu(String s) {
+        StringBuilder out = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c != '\u3063') out.append(c);
+        }
+        return out.toString();
+    }
+
+    /**
+     * Resolves a contraction expansion, following chained table expansions
+     * such as なくちゃ -> なくては -> ない before deinflecting.
+     */
+    private static JMDict.InflectHit cachedContraction(String surface) {
+        String expanded = surface;
+        JMDict.InflectHit hit = cachedInflection(expanded);
+        for (int pass = 0; hit == null && pass < 3; pass++) {
+            String next = expandContractionOnce(expanded);
+            if (next == null || next.equals(expanded)) break;
+            expanded = next;
+            hit = cachedInflection(expanded);
+        }
+        return hit;
+    }
+
+    /** Applies the longest trailing colloquial contraction table entry once. */
+    private static String expandContractionOnce(String s) {
+        if (s == null || s.length() < 2) return null;
+        int[] rules = CONT_RULES.get(s.charAt(s.length() - 1));
+        if (rules == null) return null;
+        for (int ri = 0; ri < rules.length; ri++) {
+            int r = rules[ri];
+            String suffix = CONT_SUFFIX[r];
+            int sl = suffix.length();
+            if (s.length() <= sl) continue;
+            if (s.regionMatches(s.length() - sl, suffix, 0, sl)) {
+                return s.substring(0, s.length() - sl) + CONT_EXPAND[r];
+            }
+        }
+        return null;
     }
 
     private static JMDict.InflectHit cachedInflection(String surface) {

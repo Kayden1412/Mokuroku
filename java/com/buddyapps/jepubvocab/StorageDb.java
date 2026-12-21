@@ -36,7 +36,7 @@ final class StorageDb extends SQLiteOpenHelper {
     private static final String PROFILES = "profiles";
     private static final String DB_NAME = "mokuroku.db";
     // Bump together with Library.CACHE_VERSION when the stored format changes.
-    private static final int DB_VERSION = 24;
+    private static final int DB_VERSION = 25;
     private static final int CHUNK_BYTES = 256 * 1024;
     private static final String KNOWN_OVERRIDES = "known_overrides";
     private static final String ANKI_KNOWN = "anki_known";
@@ -116,8 +116,16 @@ final class StorageDb extends SQLiteOpenHelper {
             createProfiles(db);
             populateMeta(db);
         }
+        // The tokenizer overhaul invalidates cached tokens, snippets and
+        // coverage. Run it at most once per upgrade even for very old books;
+        // retokenizeBook() also recomputes difficulty.
+        boolean retokenized = false;
+        if (oldVersion < 21) {
+            createCoverageIndex(db);
+        }
         if (oldVersion < 13) {
             retokenizeAll(db);
+            retokenized = true;
         }
         if (oldVersion < 14) {
             db.execSQL("DROP TABLE IF EXISTS " + KNOWN_OVERRIDES);
@@ -126,32 +134,27 @@ final class StorageDb extends SQLiteOpenHelper {
             createKnownTables(db);
             createCoverage(db);
         }
-        if (oldVersion < 15) {
-            // Sentence coverage now ignores particles and other non-content
-            // tokens, so old cached numbers are not comparable.
-            db.execSQL("DELETE FROM " + COVERAGE);
-        }
-        if (oldVersion < 16) {
-            // Coverage computation bug could cache 0 readable/i+1 when JMDict
-            // was not loaded in background workers; recompute.
-            db.execSQL("DELETE FROM " + COVERAGE);
-        }
-        if (oldVersion < 17) {
-            // Restore occ/unique coverage to all keepable tokens; readable/i+1
-            // remains content-word based.
-            db.execSQL("DELETE FROM " + COVERAGE);
-        }
         if (oldVersion < 20) {
             // Fixed particle/kana homograph priority, removed phrase-like
             // JitenRank entries (木の, となりの), fixed JMnedict name filtering,
             // and improved phrase/number tokenization. Retokenize once.
-            retokenizeAll(db);
+            if (!retokenized) {
+                retokenizeAll(db);
+                retokenized = true;
+            }
+        }
+        if (oldVersion < 25) {
+            // New exact POS Viterbi tokenizer, inflection costs, contractions
+            // and kyūjitai lookup folding; old tokens and difficulty are stale.
+            if (!retokenized) {
+                retokenizeAll(db);
+                retokenized = true;
+            }
+        }
+        if (retokenized) {
             db.execSQL("DELETE FROM " + COVERAGE);
         }
-        if (oldVersion < 21) {
-            createCoverageIndex(db);
-        }
-        if (oldVersion < 24) {
+        if (oldVersion < 24 && !retokenized) {
             backfillDifficulty(db, true);
         }
     }
@@ -210,9 +213,8 @@ final class StorageDb extends SQLiteOpenHelper {
             String name = names.get(i);
             byte[] raw = readChunks(db, id);
             if (raw == null || raw.length == 0) continue;
-            Object o = readObject(raw);
-            if (!(o instanceof Library.BookInfo)) continue;
-            Library.BookInfo book = (Library.BookInfo) o;
+            Library.BookInfo book = deserialize(raw);
+            if (book == null) continue;
             if (book.fileName == null || book.fileName.isEmpty()) book.fileName = name;
             Library.retokenizeBook(book);
             byte[] data = serialize(book);

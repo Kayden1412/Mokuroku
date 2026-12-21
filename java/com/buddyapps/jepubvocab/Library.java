@@ -1846,8 +1846,9 @@ public final class Library {
 
     /**
      * Collects {@code <ruby>base<rt>reading</rt></ruby>} pairs before the main
-     * text pass drops the readings. The base is the visible surface text, so
-     * the tokenizer can prefer that exact span and check homograph readings.
+     * text pass drops the readings. Handles group-ruby, mono-ruby with
+     * multiple {@code <rb>/<rt>} pairs or interleaved bases, strips {@code <rp>}
+     * fallback parentheses, and keeps the first reading for repeated bases.
      */
     private static void collectRuby(String html, Map<String, String> out) {
         int i = 0;
@@ -1859,21 +1860,67 @@ public final class Library {
             if (openEnd < 0) return;
             int close = indexOfIgnoreCase(html, "</ruby>", openEnd + 1);
             if (close < 0) return;
-            String inner = html.substring(openEnd + 1, close);
-            int rt = indexOfIgnoreCase(inner, "<rt", 0);
-            if (rt >= 0) {
+            String inner = stripRubyRp(html.substring(openEnd + 1, close));
+            int baseCursor = 0;
+            int search = 0;
+            while (true) {
+                int rt = indexOfIgnoreCase(inner, "<rt", search);
+                if (rt < 0) break;
                 int rtOpen = inner.indexOf('>', rt);
-                int rtClose = rtOpen < 0 ? -1 : indexOfIgnoreCase(inner, "</rt>", rtOpen + 1);
-                if (rtOpen >= 0 && rtClose > rtOpen) {
-                    String base = htmlToText(inner.substring(0, rt)).trim();
-                    String reading = htmlToText(inner.substring(rtOpen + 1, rtClose)).trim();
-                    if (!base.isEmpty() && !reading.isEmpty() && base.length() <= 24) {
-                        out.put(base, reading);
-                    }
+                if (rtOpen < 0) break;
+                if (rtOpen > 0 && inner.charAt(rtOpen - 1) == '/') {
+                    baseCursor = rtOpen + 1;
+                    search = baseCursor;
+                    continue;
                 }
+                int rtClose = indexOfIgnoreCase(inner, "</rt>", rtOpen + 1);
+                if (rtClose < 0) break;
+                String base = htmlToText(inner.substring(baseCursor, rt)).trim();
+                String reading = htmlToText(inner.substring(rtOpen + 1, rtClose)).trim();
+                if (base.length() > 0 && base.length() <= 24
+                        && !reading.isEmpty()
+                        && hasRubyContent(base) && hasRubyContent(reading)
+                        && !out.containsKey(base)) {
+                    out.put(base, reading);
+                }
+                baseCursor = rtClose + 5;
+                search = baseCursor;
             }
             i = close + 7;
         }
+    }
+
+    /** Removes {@code <rp>...</rp>} fallback markup from a ruby block. */
+    private static String stripRubyRp(String s) {
+        int pos = indexOfIgnoreCase(s, "<rp", 0);
+        if (pos < 0) return s;
+        StringBuilder sb = new StringBuilder(s.length());
+        int cur = 0;
+        while (pos >= 0) {
+            sb.append(s, cur, pos);
+            int openEnd = s.indexOf('>', pos);
+            if (openEnd < 0) return sb.toString();
+            if (openEnd > 0 && s.charAt(openEnd - 1) == '/') {
+                cur = openEnd + 1;
+            } else {
+                int close = indexOfIgnoreCase(s, "</rp>", openEnd + 1);
+                if (close < 0) {
+                    cur = openEnd + 1;
+                    break;
+                }
+                cur = close + 5;
+            }
+            pos = indexOfIgnoreCase(s, "<rp", cur);
+        }
+        sb.append(s, cur, s.length());
+        return sb.toString();
+    }
+
+    private static boolean hasRubyContent(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            if (Character.isLetterOrDigit(s.charAt(i))) return true;
+        }
+        return false;
     }
 
     private static int indexOfIgnoreCase(String s, String needle, int from) {
