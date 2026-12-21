@@ -57,12 +57,15 @@ final class Tokenizer {
     // as a fallback when no split exists.
     private static final double PHRASE_PENALTY = 18.0;
     private static final int PHRASE_RANK = 15000;
+    private static final double PARTICLE_PREFIX_PENALTY = 5.0;
+    private static final int PARTICLE_PREFIX_RANK = 15000;
+    private static final int PARTICLE_PREFIX_REMAINDER_RANK = 10000;
     private static final double EXPR_PENALTY = 18.0;
     private static final int MAX_WORD_LEN = 16;
     private static final int MAX_KANJI_FALLBACK = 8;
     private static final int MAX_INFLECT_CACHE = 32768;
 
-    private static final double BASE_WORD_COST = 4.5;
+    private static final double BASE_WORD_COST = 2.3;
     private static final double UNK_KANJI_BASE = 22.0;
     private static final double UNK_KANJI_STEP = 6.0;
     private static final double UNK_KATA_BASE = 20.0;
@@ -340,6 +343,32 @@ final class Tokenizer {
                 || c == 'の';
     }
 
+    private static boolean isParticlePrefixChar(char c) {
+        return c == 'は' || c == 'が' || c == 'を' || c == 'に' || c == 'で'
+                || c == 'と' || c == 'も' || c == 'へ' || c == 'の';
+    }
+
+    /**
+     * Rare all-hiragana words starting with a particle where the remainder is
+     * a common dictionary word (にわたし, のなか, もとき, ...). These are
+     * almost always a particle plus a following word rather than a real
+     * single token; avoid checking the trie unless the cheap tests pass.
+     */
+    private static boolean isRareParticlePrefixed(Trie t, String text, int start,
+                                                   int i, int j, int rank, char first) {
+        if (j - i < 3 || rank <= PARTICLE_PREFIX_RANK || !isParticlePrefixChar(first)) {
+            return false;
+        }
+        for (int k = i + 1; k < j; k++) {
+            if (!isHira(text.charAt(start + k))) return false;
+        }
+        String remainder = text.substring(start + i + 1, start + j);
+        int remNode = t.lookup(remainder);
+        if (remNode < 0 || !t.isWord(remNode)) return false;
+        int remRank = t.rank(remNode);
+        return remRank > 0 && remRank < PARTICLE_PREFIX_REMAINDER_RANK;
+    }
+
     private static String normalizeDigits(String text, int from, int to) {
         StringBuilder sb = new StringBuilder(to - from);
         for (int k = from; k < to; k++) {
@@ -519,13 +548,17 @@ final class Tokenizer {
                     boolean unranked = r <= 0;
                     if (unranked) r = DEFAULT_RANK;
                     char lastChar = text.charAt(start + j - 1);
-                    boolean badPhrase = phraseLike && (edgeClass == POS_PARTICLE
-                            || edgeClass == POS_CONJ
-                            || isParticleChar(lastChar)
-                            || r > PHRASE_RANK);
+                    boolean badPhrase = phraseLike && (r > PHRASE_RANK
+                            || edgeClass == POS_PARTICLE
+                            || (edgeClass == POS_EXPR && r > PHRASE_RANK)
+                            || ((isKanjiStart(ch0) || edgeClass == POS_CONJ)
+                                && isParticleChar(lastChar) && r > 5000));
                     double penalty = (edgeClass == POS_EXPR && r > PHRASE_RANK)
                             ? EXPR_PENALTY
                             : (badPhrase ? PHRASE_PENALTY : 0.0);
+                    if (isRareParticlePrefixed(t, text, start, i, j, r, ch0)) {
+                        penalty += PARTICLE_PREFIX_PENALTY;
+                    }
                     double c = BASE_WORD_COST + Math.log(r + 2.0)
                             + (unranked ? UNRANKED_PENALTY : 0.0)
                             + penalty;
@@ -789,7 +822,8 @@ final class Tokenizer {
     }
 
     private static double startCost(byte cur) {
-        if (cur == POS_PARTICLE || cur == POS_AUX) return 0.3;
+        if (cur == POS_PARTICLE) return 1.5;
+        if (cur == POS_AUX) return 0.3;
         if (cur == POS_CONJ || cur == POS_INTERJ) return -0.1;
         return 0.0;
     }

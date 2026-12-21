@@ -41,7 +41,7 @@ final class StorageDb extends SQLiteOpenHelper {
     private static final String PROFILES = "profiles";
     private static final String DB_NAME = "mokuroku.db";
     // Bump together with Library.CACHE_VERSION when the stored format changes.
-    private static final int DB_VERSION = 25;
+    private static final int DB_VERSION = 26;
     private static final int CHUNK_BYTES = 256 * 1024;
     private static final String KNOWN_OVERRIDES = "known_overrides";
     private static final String ANKI_KNOWN = "anki_known";
@@ -148,9 +148,10 @@ final class StorageDb extends SQLiteOpenHelper {
                 retokenized = true;
             }
         }
-        if (oldVersion < 25) {
-            // New exact POS Viterbi tokenizer, inflection costs, contractions
-            // and kyūjitai lookup folding; old tokens and difficulty are stale.
+        if (oldVersion < 26) {
+            // New exact POS Viterbi tokenizer, inflection costs, contractions,
+            // kyūjitai lookup folding and particle-prefix handling; old tokens
+            // and difficulty are stale.
             if (!retokenized) {
                 retokenizeAll(db);
                 retokenized = true;

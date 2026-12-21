@@ -5,7 +5,9 @@ import android.content.Context;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Standalone regression tests for tokenizer segmentation, deinflection,
@@ -31,6 +33,7 @@ public final class TokenizerRegressionTest {
             testKyujitaiFolding();
             testEmphaticElongation();
             testDigits();
+            testParticlePrefixBoundaries();
         } catch (Throwable t) {
             System.err.println("FAILED after " + passed + " checks");
             t.printStackTrace(System.err);
@@ -201,4 +204,61 @@ public final class TokenizerRegressionTest {
         expectTokens("１週間の間", "１週間", "間");
         expectTokens("2週間の間", "２週間", "間");
     }
+    /**
+     * Runs tokenization with the output STOP filter temporarily cleared so
+     * tests can inspect the winning segmentation (including words like こと
+     * that are deliberately filtered from vocabulary output).
+     */
+    private static List<String> tokenizeRevealingStop(String text) throws Exception {
+        Field f = Tokenizer.class.getDeclaredField("STOP");
+        f.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        Set<String> stop = (Set<String>) f.get(null);
+        Set<String> saved = new HashSet<String>(stop);
+        stop.clear();
+        try {
+            return tokenize(text);
+        } finally {
+            stop.clear();
+            stop.addAll(saved);
+        }
+    }
+
+    private static void testParticlePrefixBoundaries() throws Exception {
+        String sentence = "それなりにわたしのこと助けてはくれたじゃない";
+        List<String> toks = tokenize(sentence);
+        expectTrue("no にわたし merge in " + toks, !toks.contains("にわたし"));
+        expectTrue("それなりに survives in " + toks,
+                toks.contains("それなりに") || toks.contains("それなり"));
+        expectTrue("わたし survives in " + toks, toks.contains("わたし"));
+        expectTrue("助ける survives in " + toks, toks.contains("助ける"));
+        expectTrue("こと is segmented in " + sentence,
+                tokenizeRevealingStop(sentence).contains("こと"));
+
+        // Common adverbs/conjunctions ending in a particle kana stay whole.
+        String[] singleTokens = {
+                "ちなみに", "たまに", "すぐに", "いっしょに",
+                "たしかに", "べつに", "ほんとに",
+                // Common particle-initial words must not split at the lower base cost.
+                "はいる", "である", "となる", "とする"
+        };
+        for (String w : singleTokens) expectTokens(w, w);
+        expectTokens("助けて", "助ける");
+        expectTrue("なに is segmented", tokenizeRevealingStop("なに").contains("なに"));
+
+        // Rare particle-prefixed dictionary words split into particle + word.
+        expectTokens("部屋のとびら", "部屋", "とびら");
+        expectTokens("机のなか", "机", "なか");
+        expectTokens("わたしとひと", "わたし", "ひと");
+        expectTokens("これもとき");
+        expectTrue("もとき does not merge",
+                !tokenizeRevealingStop("これもとき").contains("もとき"));
+        expectTokens("ここでまえ", "まえ");
+
+        // Existing phrase penalties stay in effect.
+        expectTokens("本の", "本");
+        expectTokens("間の間", "間", "間");
+        expectTrue("ものを does not merge", !tokenize("ものを").contains("ものを"));
+    }
+
 }
