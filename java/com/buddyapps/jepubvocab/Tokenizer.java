@@ -115,8 +115,9 @@ final class Tokenizer {
             "隱隠圍囲擴拡歡歓陷陥顏顔犧犠挾挟狹狭薰薫徑径惠恵攜携繼継螢蛍劑剤蠶蚕慘惨兒児絲糸" +
             "收収將将剩剰壤壌釀醸囑嘱寢寝愼慎眞真盡尽壯壮彈弾拜拝蠻蛮祕秘瓣弁籠篭脫脱虛虚齊斉" +
             "德徳";
-    private static final HashMap<Character, Character> KYUJI =
-            new HashMap<Character, Character>(KYUJI_PAIRS.length() / 2);
+    private static final char KYUJI_MIN;
+    private static final char KYUJI_MAX;
+    private static final char[] KYUJI_MAP;
 
     /**
      * Null-safe read-only view over the precompiled LOUDS trie in
@@ -169,6 +170,20 @@ final class Tokenizer {
             new HashMap<Character, int[]>();
 
     static {
+        char kMin = Character.MAX_VALUE;
+        char kMax = 0;
+        for (int i = 0; i + 1 < KYUJI_PAIRS.length(); i += 2) {
+            char old = KYUJI_PAIRS.charAt(i);
+            if (old < kMin) kMin = old;
+            if (old > kMax) kMax = old;
+        }
+        KYUJI_MIN = kMin;
+        KYUJI_MAX = kMax;
+        KYUJI_MAP = new char[(int) kMax - (int) kMin + 1];
+        for (int i = 0; i + 1 < KYUJI_PAIRS.length(); i += 2) {
+            KYUJI_MAP[KYUJI_PAIRS.charAt(i) - kMin] = KYUJI_PAIRS.charAt(i + 1);
+        }
+
         // Positive = discouraged transition, negative = preferred.
         t(POS_NOUN, POS_PARTICLE, -0.35);
         t(POS_VERB, POS_PARTICLE, -0.35);
@@ -224,9 +239,6 @@ final class Tokenizer {
             for (int i = 0; i < arr.length; i++) arr[i] = list.get(i);
             CONT_RULES.put(e.getKey(), arr);
         }
-        for (int i = 0; i + 1 < KYUJI_PAIRS.length(); i += 2) {
-            KYUJI.put(KYUJI_PAIRS.charAt(i), KYUJI_PAIRS.charAt(i + 1));
-        }
     }
 
     private static void t(int prev, int cur, double cost) {
@@ -276,23 +288,24 @@ final class Tokenizer {
     }
 
     private static char foldKyuji(char c) {
-        Character folded = KYUJI.get(c);
-        return folded != null ? folded : c;
+        if (c < KYUJI_MIN || c > KYUJI_MAX) return c;
+        char folded = KYUJI_MAP[c - KYUJI_MIN];
+        return folded != 0 ? folded : c;
     }
 
     private static String foldKyuji(String s) {
         if (s == null || s.isEmpty()) return s;
+        char[] chars = null;
         for (int i = 0; i < s.length(); i++) {
-            if (KYUJI.containsKey(s.charAt(i))) {
-                char[] chars = s.toCharArray();
-                for (int k = i; k < chars.length; k++) {
-                    Character folded = KYUJI.get(chars[k]);
-                    if (folded != null) chars[k] = folded;
-                }
-                return new String(chars);
+            char c = s.charAt(i);
+            if (c < KYUJI_MIN || c > KYUJI_MAX) continue;
+            char folded = KYUJI_MAP[c - KYUJI_MIN];
+            if (folded != 0) {
+                if (chars == null) chars = s.toCharArray();
+                chars[i] = folded;
             }
         }
-        return s;
+        return chars == null ? s : new String(chars);
     }
 
     private static char toTrieChar(char c) {
@@ -301,9 +314,17 @@ final class Tokenizer {
     }
 
     private static String toTrieString(String s) {
-        char[] chars = s.toCharArray();
-        for (int i = 0; i < chars.length; i++) chars[i] = toTrieChar(chars[i]);
-        return new String(chars);
+        if (s == null || s.isEmpty()) return s;
+        char[] chars = null;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            char folded = toTrieChar(c);
+            if (folded != c) {
+                if (chars == null) chars = s.toCharArray();
+                chars[i] = folded;
+            }
+        }
+        return chars == null ? s : new String(chars);
     }
 
     private static boolean isAllDigits(String s) {
@@ -462,194 +483,209 @@ final class Tokenizer {
         }
         dp[BOS][0] = 0.0;
 
+        int[] activeSlot = new int[STATES];
+        double[] activeBase = new double[STATES];
+        EdgeBuffer edges = new EdgeBuffer(Math.max(64, n + 16));
+
         for (int i = 0; i < n; i++) {
+            int activeCount = 0;
             int slotStart = (i == 0) ? BOS : 0;
             int slotEnd = (i == 0) ? BOS + 1 : POS_CLASSES;
             for (int slot = slotStart; slot < slotEnd; slot++) {
-                double baseCost = dp[slot][i];
-                if (baseCost >= Double.MAX_VALUE / 2) continue;
-                byte prevClass = slot == BOS ? (byte) -1 : (byte) slot;
-                int absI = start + i;
-                char ch0 = text.charAt(absI);
-                int maxEnd = Math.min(n, i + MAX_WORD_LEN);
-
-                // 1. Direct dictionary edges via the LOUDS trie.
-                int maxStemRel = -1;
-                boolean phraseLike = false;
-                boolean hasAsciiDigit = (ch0 >= '0' && ch0 <= '9');
-                int node = t.root(toTrieChar(ch0));
-                for (int j = i + 1; node >= 0; ) {
-                    byte f = t.flags(node);
-                    if ((f & FLAG_STEM) != 0) maxStemRel = j;
-                    if ((f & FLAG_WORD) != 0) {
-                        byte edgeClass = t.pos(node);
-                        int r = t.rank(node);
-                        boolean unranked = r <= 0;
-                        if (unranked) r = DEFAULT_RANK;
-                        char lastChar = text.charAt(start + j - 1);
-                        boolean badPhrase = phraseLike && (edgeClass == POS_PARTICLE
-                                || edgeClass == POS_CONJ
-                                || isParticleChar(lastChar)
-                                || r > PHRASE_RANK);
-                        double penalty = (edgeClass == POS_EXPR && r > PHRASE_RANK)
-                                ? EXPR_PENALTY
-                                : (badPhrase ? PHRASE_PENALTY : 0.0);
-                        double c = baseCost + BASE_WORD_COST + Math.log(r + 2.0)
-                                + (unranked ? UNRANKED_PENALTY : 0.0)
-                                + penalty
-                                + transition(prevClass, edgeClass);
-                        if (hintLen[i] == j - i) c -= HINT_DIRECT_BONUS;
-                        String lemma = hasAsciiDigit
-                                ? normalizeDigits(text, absI, start + j)
-                                : null;
-                        relax(dp, prevPos, prevSlot, lemmaTok, j, c, i, slot,
-                                edgeClass, lemma);
-                    }
-                    if (j >= maxEnd) break;
-                    char nextChar = text.charAt(start + j);
-                    if (nextChar >= '0' && nextChar <= '9') hasAsciiDigit = true;
-                    if (!phraseLike && isParticleChar(nextChar) && (f & FLAG_WORD) != 0
-                            && (j - i >= 2 || isKanjiStart(ch0))) {
-                        phraseLike = true;
-                    }
-                    node = t.child(node, toTrieChar(nextChar));
-                    j++;
+                if (dp[slot][i] < Double.MAX_VALUE / 2) {
+                    activeSlot[activeCount] = slot;
+                    activeBase[activeCount] = dp[slot][i];
+                    activeCount++;
                 }
+            }
+            if (activeCount == 0) continue;
 
-                // 2. Stem-gated inflected edges via cached Deinflector.
-                if (maxStemRel >= 0) {
-                    int hiraLimit = Math.min(maxEnd, maxStemRel + 10);
-                    int hiraEnd = maxStemRel;
-                    while (hiraEnd < hiraLimit && isHira(text.charAt(start + hiraEnd))) {
-                        hiraEnd++;
-                    }
-                    for (int j = hiraEnd; j >= i + 2; j--) {
-                        if (!isHira(text.charAt(start + j - 1))) continue;
-                        String surface = foldKyuji(text.substring(absI, start + j));
-                        JMDict.InflectHit hit = cachedInflection(surface);
-                        if (hit != null) {
-                            byte edgeClass = JMDict.posClassOf(hit.lemma);
-                            double c = baseCost + BASE_WORD_COST + Math.log(hit.rank + 2.0)
-                                    + (hit.rank >= DEFAULT_RANK ? UNRANKED_PENALTY : 0.0)
-                                    + INFLECT_BASE_COST + INFLECT_STEP_COST * hit.steps
-                                    + transition(prevClass, edgeClass);
-                            if (hintLen[i] > 0 && hintRead[i] != null
-                                    && j - i >= hintLen[i]
-                                    && JMDict.readingMatches(hit.lemma, hintRead[i])) {
-                                c -= HINT_INFLECT_BONUS;
-                            }
-                            relax(dp, prevPos, prevSlot, lemmaTok, j, c, i, slot,
-                                    edgeClass, hit.lemma);
+            edges.reset();
+            int absI = start + i;
+            char ch0 = text.charAt(absI);
+            int maxEnd = Math.min(n, i + MAX_WORD_LEN);
+
+            // 1. Direct dictionary edges via the LOUDS trie.
+            int maxStemRel = -1;
+            boolean phraseLike = false;
+            boolean hasAsciiDigit = (ch0 >= '0' && ch0 <= '9');
+            int node = t.root(toTrieChar(ch0));
+            for (int j = i + 1; node >= 0; ) {
+                byte f = t.flags(node);
+                if ((f & FLAG_STEM) != 0) maxStemRel = j;
+                if ((f & FLAG_WORD) != 0) {
+                    byte edgeClass = t.pos(node);
+                    int r = t.rank(node);
+                    boolean unranked = r <= 0;
+                    if (unranked) r = DEFAULT_RANK;
+                    char lastChar = text.charAt(start + j - 1);
+                    boolean badPhrase = phraseLike && (edgeClass == POS_PARTICLE
+                            || edgeClass == POS_CONJ
+                            || isParticleChar(lastChar)
+                            || r > PHRASE_RANK);
+                    double penalty = (edgeClass == POS_EXPR && r > PHRASE_RANK)
+                            ? EXPR_PENALTY
+                            : (badPhrase ? PHRASE_PENALTY : 0.0);
+                    double c = BASE_WORD_COST + Math.log(r + 2.0)
+                            + (unranked ? UNRANKED_PENALTY : 0.0)
+                            + penalty;
+                    if (hintLen[i] == j - i) c -= HINT_DIRECT_BONUS;
+                    String lemma = hasAsciiDigit
+                            ? normalizeDigits(text, absI, start + j)
+                            : null;
+                    edges.add(j, edgeClass, c, lemma);
+                }
+                if (j >= maxEnd) break;
+                char nextChar = text.charAt(start + j);
+                if (nextChar >= '0' && nextChar <= '9') hasAsciiDigit = true;
+                if (!phraseLike && isParticleChar(nextChar) && (f & FLAG_WORD) != 0
+                        && (j - i >= 2 || isKanjiStart(ch0))) {
+                    phraseLike = true;
+                }
+                node = t.child(node, toTrieChar(nextChar));
+                j++;
+            }
+
+            // 2. Stem-gated inflected edges via cached Deinflector.
+            if (maxStemRel >= 0) {
+                int hiraLimit = Math.min(maxEnd, maxStemRel + 10);
+                int hiraEnd = maxStemRel;
+                while (hiraEnd < hiraLimit && isHira(text.charAt(start + hiraEnd))) {
+                    hiraEnd++;
+                }
+                for (int j = hiraEnd; j >= i + 2; j--) {
+                    if (!isHira(text.charAt(start + j - 1))) continue;
+                    String surface = foldKyuji(text.substring(absI, start + j));
+                    JMDict.InflectHit hit = cachedInflection(surface);
+                    if (hit != null) {
+                        byte edgeClass = JMDict.posClassOf(hit.lemma);
+                        double c = BASE_WORD_COST + Math.log(hit.rank + 2.0)
+                                + (hit.rank >= DEFAULT_RANK ? UNRANKED_PENALTY : 0.0)
+                                + INFLECT_BASE_COST + INFLECT_STEP_COST * hit.steps;
+                        if (hintLen[i] > 0 && hintRead[i] != null
+                                && j - i >= hintLen[i]
+                                && JMDict.readingMatches(hit.lemma, hintRead[i])) {
+                            c -= HINT_INFLECT_BONUS;
                         }
+                        edges.add(j, edgeClass, c, hit.lemma);
                     }
                 }
+            }
 
-                // 3. Colloquial contraction edges (食べてる -> 食べる, 行かなきゃ -> 行く).
-                // Only after a real dictionary stem: contractions follow verbs.
-                if (maxStemRel >= 0) {
-                    int contEnd = Math.min(n, i + MAX_WORD_LEN + 4);
-                    for (int j = i + 2; j <= contEnd; j++) {
-                        int[] rules = CONT_RULES.get(text.charAt(start + j - 1));
-                        if (rules == null) continue;
-                        for (int ri = 0; ri < rules.length; ri++) {
-                            int r = rules[ri];
-                            String suffix = CONT_SUFFIX[r];
-                            int sl = suffix.length();
-                            int prefixEnd = start + j - sl;
-                            if (prefixEnd - start < Math.max(1, maxStemRel)) continue;
-                            if (!text.regionMatches(prefixEnd, suffix, 0, sl)) continue;
-                            String expanded = foldKyuji(
-                                    text.substring(absI, prefixEnd) + CONT_EXPAND[r]);
-                            JMDict.InflectHit hit = cachedContraction(expanded);
-                            if (hit == null) continue;
-                            byte edgeClass = JMDict.posClassOf(hit.lemma);
-                            double c = baseCost + BASE_WORD_COST + Math.log(hit.rank + 2.0)
-                                    + (hit.rank >= DEFAULT_RANK ? UNRANKED_PENALTY : 0.0)
-                                    + CONTRACTION_COST + INFLECT_STEP_COST * hit.steps
-                                    + transition(prevClass, edgeClass);
-                            if (hintLen[i] > 0 && hintRead[i] != null
-                                    && j - i >= hintLen[i]
-                                    && JMDict.readingMatches(hit.lemma, hintRead[i])) {
-                                c -= HINT_INFLECT_BONUS;
-                            }
-                            relax(dp, prevPos, prevSlot, lemmaTok, j, c, i, slot,
-                                    edgeClass, hit.lemma);
+            // 3. Colloquial contraction edges (食べてる -> 食べる, 行かなきゃ -> 行く).
+            // Only after a real dictionary stem: contractions follow verbs.
+            if (maxStemRel >= 0) {
+                int contEnd = Math.min(n, i + MAX_WORD_LEN + 4);
+                for (int j = i + 2; j <= contEnd; j++) {
+                    int[] rules = CONT_RULES.get(text.charAt(start + j - 1));
+                    if (rules == null) continue;
+                    for (int ri = 0; ri < rules.length; ri++) {
+                        int r = rules[ri];
+                        String suffix = CONT_SUFFIX[r];
+                        int sl = suffix.length();
+                        int prefixEnd = start + j - sl;
+                        if (prefixEnd - start < Math.max(1, maxStemRel)) continue;
+                        if (!text.regionMatches(prefixEnd, suffix, 0, sl)) continue;
+                        String expanded = foldKyuji(
+                                text.substring(absI, prefixEnd) + CONT_EXPAND[r]);
+                        JMDict.InflectHit hit = cachedContraction(expanded);
+                        if (hit == null) continue;
+                        byte edgeClass = JMDict.posClassOf(hit.lemma);
+                        double c = BASE_WORD_COST + Math.log(hit.rank + 2.0)
+                                + (hit.rank >= DEFAULT_RANK ? UNRANKED_PENALTY : 0.0)
+                                + CONTRACTION_COST + INFLECT_STEP_COST * hit.steps;
+                        if (hintLen[i] > 0 && hintRead[i] != null
+                                && j - i >= hintLen[i]
+                                && JMDict.readingMatches(hit.lemma, hintRead[i])) {
+                            c -= HINT_INFLECT_BONUS;
                         }
+                        edges.add(j, edgeClass, c, hit.lemma);
                     }
                 }
+            }
 
-                // 4. Emphatic elongation fallback (すごーい -> すごい, やっばっっ -> やばい).
+            // 4. Emphatic elongation fallback (すごーい -> すごい, やっばっっ -> やばい).
+            for (int j = i + 2; j <= maxEnd; j++) {
+                if (elongPrefix[j] - elongPrefix[i] == 0) continue;
+                String surface = text.substring(absI, start + j);
+                String[] candidates = elongationCandidates(surface);
+                if (candidates == null) continue;
+                for (int ci = 0; ci < candidates.length; ci++) {
+                    String lookupForm = toTrieString(candidates[ci]);
+                    String lemma;
+                    byte edgeClass;
+                    int r;
+                    int node2 = t.lookup(lookupForm);
+                    if (node2 >= 0 && t.isWord(node2)) {
+                        lemma = lookupForm;
+                        edgeClass = t.pos(node2);
+                        r = t.rank(node2) > 0 ? t.rank(node2) : DEFAULT_RANK;
+                    } else {
+                        JMDict.InflectHit hit = cachedInflection(lookupForm);
+                        if (hit == null) continue;
+                        lemma = hit.lemma;
+                        edgeClass = JMDict.posClassOf(hit.lemma);
+                        r = hit.rank;
+                    }
+                    double c = BASE_WORD_COST + Math.log(r + 2.0)
+                            + (r >= DEFAULT_RANK ? UNRANKED_PENALTY : 0.0)
+                            + ELONGATION_COST;
+                    if (hintLen[i] == j - i) c -= HINT_DIRECT_BONUS;
+                    edges.add(j, edgeClass, c, lemma);
+                    break;
+                }
+            }
+
+            // 5. Unknown / OOV fallback edges.
+            if (isDigitChar(ch0)) {
+                int dEnd = i + 1;
+                while (dEnd < maxEnd && isDigitChar(text.charAt(start + dEnd))) dEnd++;
+                double cd = BASE_WORD_COST + Math.log(100.0);
+                edges.add(dEnd, POS_NUM, cd, null);
+            } else if (isKanjiStart(ch0)) {
+                double c1 = UNK_KANJI_BASE;
+                edges.add(i + 1, POS_NOUN, c1, null);
+                int kMax = Math.min(n, i + MAX_KANJI_FALLBACK);
+                for (int j = i + 2; j <= kMax; j++) {
+                    if (!isKanji(text.charAt(start + j - 1))) break;
+                    double ck = UNK_KANJI_BASE + UNK_KANJI_STEP * (j - i - 1);
+                    edges.add(j, POS_NOUN, ck, null);
+                }
+            } else if (isKata(ch0)) {
+                double c1 = UNK_CHAR_COST;
+                edges.add(i + 1, POS_NOUN, c1, null);
                 for (int j = i + 2; j <= maxEnd; j++) {
-                    if (elongPrefix[j] - elongPrefix[i] == 0) continue;
-                    String surface = text.substring(absI, start + j);
-                    String[] candidates = elongationCandidates(surface);
-                    if (candidates == null) continue;
-                    for (int ci = 0; ci < candidates.length; ci++) {
-                        String lookupForm = toTrieString(candidates[ci]);
-                        String lemma;
-                        byte edgeClass;
-                        int r;
-                        int node2 = t.lookup(lookupForm);
-                        if (node2 >= 0 && t.isWord(node2)) {
-                            lemma = lookupForm;
-                            edgeClass = t.pos(node2);
-                            r = t.rank(node2) > 0 ? t.rank(node2) : DEFAULT_RANK;
-                        } else {
-                            JMDict.InflectHit hit = cachedInflection(lookupForm);
-                            if (hit == null) continue;
-                            lemma = hit.lemma;
-                            edgeClass = JMDict.posClassOf(hit.lemma);
-                            r = hit.rank;
-                        }
-                        double c = baseCost + BASE_WORD_COST + Math.log(r + 2.0)
-                                + (r >= DEFAULT_RANK ? UNRANKED_PENALTY : 0.0)
-                                + ELONGATION_COST + transition(prevClass, edgeClass);
-                        if (hintLen[i] == j - i) c -= HINT_DIRECT_BONUS;
-                        relax(dp, prevPos, prevSlot, lemmaTok, j, c, i, slot,
-                                edgeClass, lemma);
-                        break;
-                    }
+                    if (!isKata(text.charAt(start + j - 1))) break;
+                    double ck = UNK_KATA_BASE + UNK_KATA_STEP * (j - i - 1);
+                    edges.add(j, POS_NOUN, ck, null);
                 }
+            } else {
+                double c1 = UNK_CHAR_COST;
+                edges.add(i + 1, POS_UNKNOWN, c1, null);
+            }
 
-                // 5. Unknown / OOV fallback edges.
-                if (isDigitChar(ch0)) {
-                    int dEnd = i + 1;
-                    while (dEnd < maxEnd && isDigitChar(text.charAt(start + dEnd))) dEnd++;
-                    double cd = baseCost + BASE_WORD_COST + Math.log(100.0)
-                            + transition(prevClass, POS_NUM);
-                    relax(dp, prevPos, prevSlot, lemmaTok, dEnd, cd, i, slot,
-                            POS_NUM, null);
-                } else if (isKanjiStart(ch0)) {
-                    double c1 = baseCost + UNK_KANJI_BASE
-                            + transition(prevClass, POS_NOUN);
-                    relax(dp, prevPos, prevSlot, lemmaTok, i + 1, c1, i, slot,
-                            POS_NOUN, null);
-                    int kMax = Math.min(n, i + MAX_KANJI_FALLBACK);
-                    for (int j = i + 2; j <= kMax; j++) {
-                        if (!isKanji(text.charAt(start + j - 1))) break;
-                        double ck = baseCost + UNK_KANJI_BASE + UNK_KANJI_STEP * (j - i - 1)
-                                + transition(prevClass, POS_NOUN);
-                        relax(dp, prevPos, prevSlot, lemmaTok, j, ck, i, slot,
-                                POS_NOUN, null);
+            // Relax every generated edge once over all active predecessor
+            // states. Edges and unary costs are independent of the slot, so
+            // only the cheapest transition per edge needs to be considered.
+            for (int e = 0; e < edges.count; e++) {
+                int edgeEnd = edges.end[e];
+                byte edgeClass = edges.cls[e];
+                double unary = edges.cost[e];
+                String lemma = edges.lemma[e];
+                double best = Double.MAX_VALUE;
+                int bestPrevSlot = -1;
+                for (int a = 0; a < activeCount; a++) {
+                    int prevSlotIdx = activeSlot[a];
+                    byte prevClass = prevSlotIdx == BOS ? (byte) -1 : (byte) prevSlotIdx;
+                    double candidate = activeBase[a] + transition(prevClass, edgeClass);
+                    if (candidate < best) {
+                        best = candidate;
+                        bestPrevSlot = prevSlotIdx;
                     }
-                } else if (isKata(ch0)) {
-                    double c1 = baseCost + UNK_CHAR_COST
-                            + transition(prevClass, POS_NOUN);
-                    relax(dp, prevPos, prevSlot, lemmaTok, i + 1, c1, i, slot,
-                            POS_NOUN, null);
-                    for (int j = i + 2; j <= maxEnd; j++) {
-                        if (!isKata(text.charAt(start + j - 1))) break;
-                        double ck = baseCost + UNK_KATA_BASE + UNK_KATA_STEP * (j - i - 1)
-                                + transition(prevClass, POS_NOUN);
-                        relax(dp, prevPos, prevSlot, lemmaTok, j, ck, i, slot,
-                                POS_NOUN, null);
-                    }
-                } else {
-                    double c1 = baseCost + UNK_CHAR_COST
-                            + transition(prevClass, POS_UNKNOWN);
-                    relax(dp, prevPos, prevSlot, lemmaTok, i + 1, c1, i, slot,
-                            POS_UNKNOWN, null);
                 }
+                if (bestPrevSlot < 0) continue;
+                relax(dp, prevPos, prevSlot, lemmaTok, edgeEnd, best + unary, i,
+                        bestPrevSlot, edgeClass, lemma);
             }
         }
 
@@ -698,11 +734,52 @@ final class Tokenizer {
                               byte edgeClass, String lemma) {
         int nextSlot = (edgeClass >= 0 && edgeClass < POS_CLASSES)
                 ? edgeClass : POS_UNKNOWN;
-        if (cost < dp[nextSlot][j]) {
+        // Keep the old slot-major tie-breaking: on equal cost, the lower
+        // predecessor slot wins, and among edges from the same slot the first
+        // edge generated wins.
+        if (cost < dp[nextSlot][j]
+                || (cost == dp[nextSlot][j] && slot < prevSlot[nextSlot][j])) {
             dp[nextSlot][j] = cost;
             prevPos[nextSlot][j] = i;
             prevSlot[nextSlot][j] = (byte) slot;
             lemmaTok[nextSlot][j] = lemma;
+        }
+    }
+
+    /** Growable per-position edge scratch space, reused for a whole span. */
+    private static final class EdgeBuffer {
+        int[] end;
+        byte[] cls;
+        double[] cost;
+        String[] lemma;
+        int count;
+
+        EdgeBuffer(int capacity) {
+            end = new int[capacity];
+            cls = new byte[capacity];
+            cost = new double[capacity];
+            lemma = new String[capacity];
+        }
+
+        void reset() {
+            count = 0;
+        }
+
+        void add(int edgeEnd, byte edgeClass, double unaryCost, String edgeLemma) {
+            if (count == end.length) grow();
+            end[count] = edgeEnd;
+            cls[count] = edgeClass;
+            cost[count] = unaryCost;
+            lemma[count] = edgeLemma;
+            count++;
+        }
+
+        private void grow() {
+            int capacity = Math.max(16, end.length * 2);
+            end = Arrays.copyOf(end, capacity);
+            cls = Arrays.copyOf(cls, capacity);
+            cost = Arrays.copyOf(cost, capacity);
+            lemma = Arrays.copyOf(lemma, capacity);
         }
     }
 

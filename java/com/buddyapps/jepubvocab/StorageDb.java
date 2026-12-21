@@ -17,6 +17,11 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 /**
  * SQLite store for parsed books. Three kinds of rows are kept apart:
@@ -208,33 +213,102 @@ final class StorageDb extends SQLiteOpenHelper {
         } finally {
             c.close();
         }
-        for (int i = 0; i < ids.size(); i++) {
-            long id = ids.get(i);
-            String name = names.get(i);
-            byte[] raw = readChunks(db, id);
-            if (raw == null || raw.length == 0) continue;
+
+        // Retokenization is CPU-bound and independent per book. Keep the
+        // worker pool small so large libraries do not exhaust phone RAM.
+        int workers = Math.min(4, Math.max(2, Runtime.getRuntime().availableProcessors()));
+        ExecutorService pool = Executors.newFixedThreadPool(workers);
+        try {
+            outer:
+            for (int base = 0; base < ids.size(); base += workers) {
+                int limit = Math.min(ids.size(), base + workers);
+                ArrayList<RetokenizeJob> jobs =
+                        new ArrayList<RetokenizeJob>(limit - base);
+                for (int i = base; i < limit; i++) {
+                    byte[] raw = readChunks(db, ids.get(i));
+                    if (raw == null || raw.length == 0) continue;
+                    jobs.add(new RetokenizeJob(ids.get(i), names.get(i), raw));
+                }
+                if (jobs.isEmpty()) continue;
+
+                List<Future<RetokenizeResult>> futures;
+                try {
+                    futures = pool.invokeAll(jobs);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+                for (int i = 0; i < futures.size(); i++) {
+                    RetokenizeResult result;
+                    try {
+                        result = futures.get(i).get();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        break outer;
+                    } catch (ExecutionException e) {
+                        Throwable cause = e.getCause();
+                        if (cause instanceof RuntimeException) throw (RuntimeException) cause;
+                        if (cause instanceof Error) throw (Error) cause;
+                        throw new RuntimeException(cause);
+                    }
+                    if (result == null) continue;
+                    db.delete(CHUNKS, "book_id=?", new String[]{String.valueOf(result.id)});
+                    writeChunks(db, result.id, result.data);
+                    if (result.coverageIndex != null) {
+                        ContentValues icv = new ContentValues();
+                        icv.put("book_id", result.id);
+                        icv.put("data", result.coverageIndex);
+                        db.insertWithOnConflict(COVERAGE_INDEX, null, icv,
+                                SQLiteDatabase.CONFLICT_REPLACE);
+                    }
+                    ContentValues cv = new ContentValues();
+                    cv.put("size", result.data.length);
+                    cv.put("meta", result.meta);
+                    db.update(BOOKS, cv, "_id=?", new String[]{String.valueOf(result.id)});
+                }
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+        db.delete(PROFILES, null, null);
+    }
+
+    private static final class RetokenizeJob implements Callable<RetokenizeResult> {
+        private final long id;
+        private final String name;
+        private final byte[] raw;
+
+        RetokenizeJob(long id, String name, byte[] raw) {
+            this.id = id;
+            this.name = name;
+            this.raw = raw;
+        }
+
+        @Override public RetokenizeResult call() {
             Library.BookInfo book = deserialize(raw);
-            if (book == null) continue;
+            if (book == null) return null;
             if (book.fileName == null || book.fileName.isEmpty()) book.fileName = name;
             Library.retokenizeBook(book);
             byte[] data = serialize(book);
             byte[] meta = serializeMeta(book);
-            if (data == null || meta == null) continue;
-            db.delete(CHUNKS, "book_id=?", new String[]{String.valueOf(id)});
-            writeChunks(db, id, data);
-            byte[] covIdx = Library.buildCoverageIndexBytes(book);
-            if (covIdx != null) {
-                ContentValues icv = new ContentValues();
-                icv.put("book_id", id);
-                icv.put("data", covIdx);
-                db.insertWithOnConflict(COVERAGE_INDEX, null, icv, SQLiteDatabase.CONFLICT_REPLACE);
-            }
-            ContentValues cv = new ContentValues();
-            cv.put("size", data.length);
-            cv.put("meta", meta);
-            db.update(BOOKS, cv, "_id=?", new String[]{String.valueOf(id)});
+            if (data == null || meta == null) return null;
+            return new RetokenizeResult(id, data, meta,
+                    Library.buildCoverageIndexBytes(book));
         }
-        db.delete(PROFILES, null, null);
+    }
+
+    private static final class RetokenizeResult {
+        final long id;
+        final byte[] data;
+        final byte[] meta;
+        final byte[] coverageIndex;
+
+        RetokenizeResult(long id, byte[] data, byte[] meta, byte[] coverageIndex) {
+            this.id = id;
+            this.data = data;
+            this.meta = meta;
+            this.coverageIndex = coverageIndex;
+        }
     }
 
     private static void populateMeta(SQLiteDatabase db) {
