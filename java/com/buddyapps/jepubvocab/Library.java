@@ -2004,6 +2004,46 @@ public final class Library {
                 || (c >= '\uF900' && c <= '\uFAFF');
     }
 
+    /** Mergesort parallel primitive arrays of ranks and counts ascending by rank. */
+    private static void sortRankCounts(int[] ranks, int[] counts, int n) {
+        if (n <= 1) return;
+        int[] tempRanks = new int[n];
+        int[] tempCounts = new int[n];
+        for (int width = 1; width < n; width <<= 1) {
+            for (int lo = 0; lo < n; lo += width << 1) {
+                int mid = Math.min(lo + width, n);
+                int hi = Math.min(lo + (width << 1), n);
+                int i = lo, j = mid, k = lo;
+                while (i < mid && j < hi) {
+                    if (ranks[i] <= ranks[j]) {
+                        tempRanks[k] = ranks[i];
+                        tempCounts[k] = counts[i];
+                        i++;
+                    } else {
+                        tempRanks[k] = ranks[j];
+                        tempCounts[k] = counts[j];
+                        j++;
+                    }
+                    k++;
+                }
+                while (i < mid) {
+                    tempRanks[k] = ranks[i];
+                    tempCounts[k] = counts[i];
+                    i++;
+                    k++;
+                }
+                while (j < hi) {
+                    tempRanks[k] = ranks[j];
+                    tempCounts[k] = counts[j];
+                    j++;
+                    k++;
+                }
+            }
+            System.arraycopy(tempRanks, 0, ranks, 0, n);
+            System.arraycopy(tempCounts, 0, counts, 0, n);
+        }
+    }
+
     /**
      * Objective per-book difficulty rating from 0.0 (easiest) to 5.0 (hardest),
      * or -1f when the book has no text or no eligible vocabulary. Independent
@@ -2013,6 +2053,8 @@ public final class Library {
         if (book == null) return -1f;
         long kanji = 0;
         long nonSpace = 0;
+        long uniqueKanji = 0;
+        long[] kanjiSeen = new long[1024]; // 65536 bits, one per UTF-16 char
         if (book.pages != null) {
             for (PageInfo page : book.pages) {
                 String text = page == null ? null : page.text;
@@ -2021,17 +2063,32 @@ public final class Library {
                     char c = text.charAt(i);
                     if (Character.isWhitespace(c)) continue;
                     nonSpace++;
-                    if (isDifficultyKanji(c)) kanji++;
+                    if (isDifficultyKanji(c)) {
+                        kanji++;
+                        int word = c >>> 6;
+                        long bit = 1L << (c & 63);
+                        if ((kanjiSeen[word] & bit) == 0) {
+                            kanjiSeen[word] |= bit;
+                            uniqueKanji++;
+                        }
+                    }
                 }
             }
         }
         if (nonSpace == 0) return -1f;
 
-        double vocabSum = 0.0;
-        long vocabCount = 0;
         HashMap<String, Integer> map = book.vocabMap;
         DictBin dict = JMDict.dict();
-        if (map != null && dict != null) {
+        int[] ranks = null;
+        int[] counts = null;
+        int entryCount = 0;
+        long vocabCount = 0;
+        long rareCount = 0;
+        double clampedLogSum = 0.0;
+        int uniqueWords = 0;
+        if (map != null && dict != null && !map.isEmpty()) {
+            ranks = new int[map.size()];
+            counts = new int[map.size()];
             for (Map.Entry<String, Integer> e : map.entrySet()) {
                 String w = e.getKey();
                 Integer countObj = e.getValue();
@@ -2042,27 +2099,59 @@ public final class Library {
                 if (JMNedict.isName(w)) continue;
                 if (dict.lookup(w) < 0) continue;
                 int rank = JitenRank.rank(w);
-                vocabSum += Math.log(rank + 2.0) * count;
+                ranks[entryCount] = rank;
+                counts[entryCount] = count;
+                entryCount++;
+                uniqueWords++;
                 vocabCount += count;
+                if (rank > 10000) rareCount += count;
+                clampedLogSum += Math.log(Math.min(rank, 150000) + 2.0) * count;
             }
         }
         if (vocabCount == 0) return -1f;
 
-        double meanLog = vocabSum / vocabCount;
-        double vocabScore = clamp01((meanLog - 5.5) / (9.2 - 5.5));
-        double sentScore = clamp01((book.avgSentenceLength - 12.0) / (55.0 - 12.0));
-        double narrationScore = clamp01((70.0 - book.dialoguePercent) / (70.0 - 10.0));
+        double meanLog = clampedLogSum / vocabCount;
+        double vocabMean = clamp01((meanLog - 5.2) / (7.6 - 5.2));
+
+        sortRankCounts(ranks, counts, entryCount);
+        int p90Rank = ranks[entryCount - 1];
+        long cumulative = 0;
+        for (int i = 0; i < entryCount; i++) {
+            cumulative += counts[i];
+            if (cumulative >= 0.90 * vocabCount) {
+                p90Rank = ranks[i];
+                break;
+            }
+        }
+        double vocabP90 = clamp01(
+                (Math.log(p90Rank + 2.0) - Math.log(1800.0))
+                        / (Math.log(30000.0) - Math.log(1800.0)));
+        double rarePct = (double) rareCount / vocabCount;
+        double rareScore = clamp01((rarePct - 0.02) / (0.20 - 0.02));
+        double vocabScore = 0.35 * vocabMean + 0.35 * vocabP90 + 0.30 * rareScore;
+
+        double uniqueKanjiScore = clamp01(
+                (Math.log(Math.max(uniqueKanji, 1)) - Math.log(400.0))
+                        / (Math.log(3200.0) - Math.log(400.0)));
         double kanjiRatio = (double) kanji / nonSpace;
-        double kanjiScore = clamp01((kanjiRatio - 0.10) / (0.40 - 0.10));
+        double kanjiRatioScore = clamp01((kanjiRatio - 0.12) / (0.36 - 0.12));
+        double kanjiScore = 0.65 * uniqueKanjiScore + 0.35 * kanjiRatioScore;
+
+        double sentScore = clamp01((book.avgSentenceLength - 14.0) / (46.0 - 14.0));
+        double narrationScore = clamp01((70.0 - book.dialoguePercent) / (70.0 - 15.0));
+        double uniqueWordScore = clamp01(
+                (Math.log(Math.max(uniqueWords, 1)) - Math.log(1000.0))
+                        / (Math.log(16000.0) - Math.log(1000.0)));
         double effectiveChars = book.charCount > 0 ? book.charCount : nonSpace;
         double lengthScore = clamp01(
-                (Math.log(effectiveChars) - Math.log(5000.0))
-                        / (Math.log(250000.0) - Math.log(5000.0)));
+                (Math.log(effectiveChars) - Math.log(8000.0))
+                        / (Math.log(250000.0) - Math.log(8000.0)));
 
-        double raw = 0.40 * vocabScore
-                + 0.18 * sentScore
-                + 0.12 * narrationScore
-                + 0.20 * kanjiScore
+        double raw = 0.38 * vocabScore
+                + 0.22 * kanjiScore
+                + 0.13 * sentScore
+                + 0.07 * narrationScore
+                + 0.10 * uniqueWordScore
                 + 0.10 * lengthScore;
         double scaled = raw * 5.0;
         if (scaled < 0.0) scaled = 0.0;
